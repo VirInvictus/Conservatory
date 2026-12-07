@@ -92,13 +92,15 @@ impl ScrobbleProgress {
     /// never qualifies (the reference scrobbler's floor). Otherwise it qualifies
     /// three ways: the track reached its natural end (a full listen), playtime
     /// reached four minutes, or playtime reached half a known duration. An unknown
-    /// duration (a stream) falls back to completion or the four-minute rule, since
+    /// duration (a stream) falls back to the four-minute rule, since
     /// "half" cannot be computed.
     pub fn eligible(&self) -> bool {
         if self.duration > 0.0 && self.duration < MIN_TRACK_SECS {
             return false;
         }
-        if self.completed || self.playtime >= SCROBBLE_AFTER_SECS {
+        if (self.completed && self.duration >= MIN_TRACK_SECS)
+            || self.playtime >= SCROBBLE_AFTER_SECS
+        {
             return true;
         }
         self.duration > 0.0 && self.playtime >= self.duration / 2.0
@@ -151,6 +153,24 @@ mod tests {
         p.tick(239.0);
         assert!(!p.eligible());
         p.tick(1.0);
+        assert!(p.eligible());
+    }
+
+    #[test]
+    fn unknown_duration_completion_does_not_bypass_floor() {
+        let mut p = prog(0.0);
+        p.tick(0.3);
+        p.mark_complete();
+        assert!(!p.eligible());
+        p.observe_duration(0.3);
+        assert!(!p.eligible());
+    }
+
+    #[test]
+    fn unknown_duration_long_stream_can_still_scrobble() {
+        let mut p = prog(0.0);
+        p.tick(240.0);
+        p.mark_complete();
         assert!(p.eligible());
     }
 

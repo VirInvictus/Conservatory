@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.10.2: enforce the scrobble duration floor (2026-12-07)
+
+Fix an intermittent scrobble eligibility failure exposed by CI: natural EOF
+with unknown duration no longer bypasses the 30-second floor. Unknown-duration
+streams remain eligible after four minutes of actual playback. Add regression
+coverage for both cases.
+
 - **vir-gtk adopted at 1.5.0** (consumer wave): the base sheet's
   checked/active default went quiet (upstream issue #1; state display
   stops spending the accent). Conservatory's own LIT-not-PAINTED

@@ -1,7 +1,5 @@
 # Patch Notes
 
-## Unreleased
-
 ## v0.10.2: enforce the scrobble duration floor (2026-12-07)
 
 Fix an intermittent scrobble eligibility failure exposed by CI: natural EOF

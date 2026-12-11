@@ -10,7 +10,7 @@ pub mod pool;
 mod probe;
 pub mod reads;
 mod worker;
-mod writes;
+pub(crate) mod writes;
 
 #[cfg(test)]
 mod fts_tests;

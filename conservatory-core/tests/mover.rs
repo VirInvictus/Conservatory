@@ -240,6 +240,78 @@ async fn crash_mid_job_rolls_forward_on_recovery() {
 }
 
 #[tokio::test]
+async fn reundo_leaves_a_later_move_in_place() {
+    let fx = fixture().await;
+    let (album, tracks) = seed(&fx, 1).await;
+    let (id, original, first) = &tracks[0];
+    let job = mover::apply(
+        &fx.worker,
+        &fx.pool,
+        MoveKind::Organize,
+        MoveMode::Move,
+        &fx.root,
+        0,
+        vec![op(&fx.root, *id, album, original, first)],
+    )
+    .await
+    .unwrap();
+    mover::undo(&fx.worker, &fx.pool, job).await.unwrap();
+
+    let later = "later/0.flac";
+    mover::apply(
+        &fx.worker,
+        &fx.pool,
+        MoveKind::Organize,
+        MoveMode::Move,
+        &fx.root,
+        0,
+        vec![op(&fx.root, *id, album, original, later)],
+    )
+    .await
+    .unwrap();
+    mover::undo(&fx.worker, &fx.pool, job).await.unwrap();
+    assert_eq!(db_path(&fx, *id), later);
+    assert!(fx.root.join(later).exists());
+    assert!(!fx.root.join(original).exists());
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_of_partial_job_leaves_the_pending_tracks_alone() {
+    let fx = fixture().await;
+    let (album, tracks) = seed(&fx, 2).await;
+    let mut ops: Vec<_> = tracks
+        .iter()
+        .map(|(id, old, new)| op(&fx.root, *id, album, old, new))
+        .collect();
+    // A track already lives somewhere newer than this stale pending plan.
+    ops[1].db_old = Some("stale/1.flac".into());
+    fs::remove_file(&ops[1].src).unwrap();
+    let job = fx
+        .worker
+        .create_move_job(
+            MoveKind::Organize,
+            MoveMode::Move,
+            fx.root.to_str().unwrap().into(),
+            0,
+            ops,
+        )
+        .await
+        .unwrap();
+    assert!(mover::recover(&fx.worker, &fx.pool).await.is_err());
+    mover::cancel(&fx.worker, &fx.pool, job).await.unwrap();
+    assert_eq!(db_path(&fx, tracks[0].0), tracks[0].2);
+    assert_eq!(db_path(&fx, tracks[1].0), tracks[1].1);
+
+    mover::undo(&fx.worker, &fx.pool, job).await.unwrap();
+    assert_eq!(db_path(&fx, tracks[0].0), tracks[0].1);
+    assert!(fx.root.join(&tracks[0].1).exists());
+    assert!(!fx.root.join(&tracks[0].2).exists());
+    assert_eq!(db_path(&fx, tracks[1].0), tracks[1].1);
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
 async fn undo_after_an_undo_crash_completes_on_retry() {
     // The audit's undo crash window: a crash between the file move-back and
     // the DB reset leaves the op `done` while its file is already back at the

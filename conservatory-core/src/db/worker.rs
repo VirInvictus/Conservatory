@@ -41,6 +41,14 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub(crate) async fn prepare_music_import(
+        &self,
+        batch: crate::import::ImportBatch,
+    ) -> Result<crate::import::PreparedImport> {
+        self.dispatch(|reply| Command::PrepareMusicImport { batch, reply })
+            .await
+    }
+
     /// Build a command with a fresh reply channel, send it, and await the
     /// worker's result. A closed channel (worker gone) surfaces as
     /// `WorkerChannelClosed` through the `?` conversions in `errors`.
@@ -1172,6 +1180,9 @@ fn handle(conn: &mut Connection, command: Command) {
                 &sort_name,
                 musicbrainz_id.as_deref(),
             ));
+        }
+        Command::PrepareMusicImport { batch, reply } => {
+            let _ = reply.send(batch.prepare(conn));
         }
         Command::GetOrCreateAlbum { album, reply } => {
             let _ = reply.send(writes::get_or_create_album(conn, &album));

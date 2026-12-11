@@ -52,6 +52,35 @@ async fn import_into(lib: &Lib, source: &Path, mode: MoveMode) -> conservatory_c
     report
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_audio_path_is_rejected_before_import() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let src = fixture_source();
+    let path = src
+        .path()
+        .join(OsString::from_vec(b"bad-\xff.mp3".to_vec()));
+    fs::rename(src.path().join("sample.mp3"), &path).unwrap();
+    let lib = lib();
+    let worker = spawn_worker(lib.db.clone()).unwrap();
+    let pool = ReadPool::new(lib.db.clone(), 1).unwrap();
+    let opts = ImportOptions {
+        library_root: lib.root.clone(),
+        mode: MoveMode::Move,
+    };
+    let err = import_folder(&worker, &pool, src.path(), &opts)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("valid UTF-8"));
+    let counts = library_counts(&pool.open().unwrap()).unwrap();
+    assert_eq!((counts.artists, counts.albums, counts.tracks), (0, 0, 0));
+    assert!(path.exists());
+    assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 0);
+    worker.shutdown_ack().await.unwrap();
+}
+
 #[tokio::test]
 async fn imports_an_album_into_the_managed_tree() {
     let src = fixture_source();

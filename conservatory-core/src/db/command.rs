@@ -50,6 +50,10 @@ pub(crate) enum Command {
     },
 
     /// Resolve an album by (album_artist_id, title), creating it on first sight.
+    PrepareMusicImport {
+        batch: crate::import::ImportBatch,
+        reply: oneshot::Sender<Result<crate::import::PreparedImport>>,
+    },
     GetOrCreateAlbum {
         album: Album,
         reply: oneshot::Sender<Result<i64>>,
@@ -713,6 +717,7 @@ impl Command {
             Self::VacuumInto { .. } => "vacuum_into",
             Self::InsertArtist { .. } => "insert_artist",
             Self::GetOrCreateArtist { .. } => "get_or_create_artist",
+            Self::PrepareMusicImport { .. } => "prepare_music_import",
             Self::GetOrCreateAlbum { .. } => "get_or_create_album",
             Self::SetAlbumShelfGenre { .. } => "set_album_shelf_genre",
             Self::InsertAlbum { .. } => "insert_album",

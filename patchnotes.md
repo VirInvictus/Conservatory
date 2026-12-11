@@ -1,5 +1,19 @@
 # Patch Notes
 
+## v0.10.3: keep imports and undo consistent (2026-12-11)
+
+- Copy import reads the bytes behind source symlinks and refuses conflicting
+  destinations, including files that appear during copying. Cross-filesystem
+  moves verify the staged copy before publishing it. (#21)
+- Music and audiobook imports skip directory symlink cycles. (#22)
+- Undo reverts completed operations only. Repeating it leaves later moves
+  and their database paths intact. (#28)
+- Music import commits its rows and its move journal in one transaction.
+  Invalid UTF-8 paths are refused before writes, and a conflict before
+  journaling rolls back every row change. The SQLite writer explicitly sets
+  its five-second lock timeout. Duplicate reports include compilations and
+  distinguish the same track number on different discs. (#42)
+
 ## v0.10.2: enforce the scrobble duration floor (2026-12-07)
 
 Fix an intermittent scrobble eligibility failure exposed by CI: natural EOF

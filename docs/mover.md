@@ -23,7 +23,7 @@ The ordering is the guarantee:
 
 A crash between (2) and (3) leaves the operation `pending` while the file is already at its target. On restart, `recover` (roll-forward) replays every `pending` op of every `in_progress` job; `relocate` sees the valid target and missing source and treats it as done, so only the DB is finalized. Recovery is idempotent and always drives a job to a consistent `completed` state. This is the spec §5.4 "journal written before the move, replayed on restart" guarantee.
 
-**Roll-forward, not roll-back:** recovery completes the move the user asked for. Undo is a separate, explicit action (`mover::undo`) on a completed job: it reverts each `done` operation in reverse (move the file back for `Move`; delete the copy for `Copy`) and restores the pre-move DB path.
+Recovery completes the move the user asked for. Undo (`mover::undo`) works backward through each `done` operation, moves the file back or deletes its copy, and restores the pre-move DB path. It skips pending operations and already-undone jobs.
 
 **Covers are the one deliberate exception to the journal:** the canonical `cover.jpg`/`cover.png` the post-move resync writes are derived data (always re-extractable from embedded art, `covers.rs`), synced idempotently so the trust-critical machinery stays untouched. That used to strand bytes: an undo moved the audio back but left the resync's covers in the now-abandoned folders (13 in the Phase 20 crash drill). Undo now prunes the canonical cover names from the destination folders no live album or book row still claims (`covers::prune_orphaned_covers`, best-effort like the resync itself: a prune failure never un-does the completed revert, and a folder a later job gave to another album keeps its cover). The empty directories themselves stay (the out-of-scope note below).
 
@@ -38,7 +38,7 @@ The undo retry (`revert`) is the one overwrite-allowed path: its own crash windo
 
 ## Conflict policy
 
-`apply` refuses the whole job if `plan` reports any conflict; nothing moves. Conflicts: a duplicate target across the batch, a missing source, or an existing destination. The user resolves them (re-tag, re-render) and re-runs. Sanitization and collision detection come from the Phase 2a path engine (`find_collisions`).
+`apply` refuses the whole job if `plan` reports any conflict; nothing moves. Conflicts: a duplicate target across the batch, a missing source, or an existing destination. Music import commits its rows and the journal in one transaction. A conflict found before the journal is committed rolls back the rows. The user resolves the conflicts (re-tag, re-render) and re-runs. Sanitization and collision detection come from the Phase 2a path engine (`find_collisions`).
 
 ## Paths
 

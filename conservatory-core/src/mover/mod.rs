@@ -218,9 +218,13 @@ pub async fn apply(
         .await?;
 
     // The journal is now the source of truth for execution; drive it.
-    let job = read_job(pool, job_id)?;
-    drive_job(worker, pool, &job).await?;
+    run_job(worker, pool, job_id).await?;
     Ok(job_id)
+}
+
+pub(crate) async fn run_job(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result<()> {
+    let job = read_job(pool, job_id)?;
+    drive_job(worker, pool, &job).await
 }
 
 /// Roll-forward recovery: drive every `in_progress` job to completion. Called at
@@ -261,6 +265,9 @@ pub async fn cancel(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Resu
 /// `undone`. Idempotent.
 pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result<()> {
     let job = read_job(pool, job_id)?;
+    if job.state == JobState::Undone {
+        return Ok(());
+    }
     let mode = MoveMode::parse(&job.mode)?;
     let mut ops = {
         let conn = pool.open()?;
@@ -269,13 +276,14 @@ pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result
     ops.reverse();
 
     for op in &ops {
-        if op.state == OpState::Done {
-            let src = PathBuf::from(&op.src_path);
-            let dst = PathBuf::from(&op.dst_path);
-            tokio::task::spawn_blocking(move || fsops::revert(&src, &dst, mode))
-                .await
-                .map_err(|e| Error::Move(format!("undo task failed to run: {e}")))??;
+        if op.state != OpState::Done {
+            continue;
         }
+        let src = PathBuf::from(&op.src_path);
+        let dst = PathBuf::from(&op.dst_path);
+        tokio::task::spawn_blocking(move || fsops::revert(&src, &dst, mode))
+            .await
+            .map_err(|e| Error::Move(format!("undo task failed to run: {e}")))??;
         worker
             .revert_operation(
                 op.id,

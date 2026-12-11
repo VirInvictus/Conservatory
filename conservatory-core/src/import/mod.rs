@@ -21,8 +21,9 @@ use chrono::Utc;
 
 use crate::accent::{CoverSource, compute_accent, find_cover_source};
 use crate::db::models::{Album, Track};
+use crate::db::writes;
 use crate::db::{ReadPool, WorkerHandle, artist_id_by_sort, matched_album};
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::import::resolve::ArtistName;
 use crate::mover::{self, Conflict, MoveKind, MoveMode, MoveOp};
 use crate::path_template::{PathTemplate, TrackFields};
@@ -109,7 +110,12 @@ pub async fn import_folder(
     source: &Path,
     opts: &ImportOptions,
 ) -> Result<ImportReport> {
+    require_utf8_path(source)?;
+    require_utf8_path(&opts.library_root)?;
     let files = scan::scan(source)?;
+    for path in &files {
+        require_utf8_path(path)?;
+    }
     let files_scanned = files.len();
 
     let mut drafts = Vec::new();
@@ -274,6 +280,10 @@ pub async fn import_folder(
             provisional.push((lrc.clone(), root.join(&pt.rel).with_extension("lrc")));
         }
     }
+    for (src, dst) in &provisional {
+        require_utf8_path(src)?;
+        require_utf8_path(dst)?;
+    }
     let conflicts = precheck_conflicts(provisional);
     if !conflicts.is_empty() {
         return Ok(ImportReport {
@@ -284,166 +294,32 @@ pub async fn import_folder(
         });
     }
 
-    // --- Persist pass (create rows, then move) ---
-    let now = Utc::now();
-    let mut album_ids = Vec::with_capacity(planned_albums.len());
-    let mut artist_ids = std::collections::HashSet::new();
-
-    for pa in &planned_albums {
-        let album_artist_id = match &pa.album_artist {
-            Some(a) => {
-                let id = worker
-                    .get_or_create_artist(a.name.clone(), a.sort.clone(), None)
-                    .await?;
-                artist_ids.insert(id);
-                Some(id)
-            }
-            None => None,
-        };
-        let folder_path = pa
-            .folder_rel
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let album = Album {
-            id: 0,
-            title: pa.title.clone().unwrap_or_else(|| "Unknown Album".into()),
-            album_artist_id,
-            shelf_genre: Some(pa.shelf_genre.clone()),
-            year: pa.year,
-            release_date: None,
-            musicbrainz_release_id: None,
-            cover_path: None,
-            accent_rgb: pa.accent,
-            folder_path,
-            added_at: Some(now),
-        };
-        album_ids.push(worker.get_or_create_album(album).await?);
-    }
-
-    let tracks = planned_tracks.len();
-    let mut ops = Vec::with_capacity(planned_tracks.len());
-    for pt in planned_tracks {
-        let PlannedTrack {
-            album_idx,
-            draft,
-            artist: track_artist,
-            rel,
-            lyrics,
-        } = pt;
-        let artist_id = match track_artist {
-            Some(a) => {
-                let id = worker.get_or_create_artist(a.name, a.sort, None).await?;
-                artist_ids.insert(id);
-                Some(id)
-            }
-            None => None,
-        };
-        let album_id = album_ids[album_idx];
-        let src = draft.source_path.clone();
-        let src_str = src.to_string_lossy().into_owned();
-        let track = Track {
-            id: 0,
-            album_id: Some(album_id),
-            artist_id,
-            title: draft.title.clone().unwrap_or_else(|| "Untitled".into()),
-            track_no: draft.track_no.map(|n| n as i32),
-            disc_no: draft.disc_no.map(|n| n as i32),
-            duration: draft.duration,
-            file_path: src_str.clone(), // source for now; the mover sets the managed path
-            format: draft.format.clone(),
-            bitrate: draft.bitrate.map(|b| b as i32),
-            sample_rate: draft.sample_rate.map(|s| s as i32),
-            replaygain_track: draft.replaygain_track,
-            replaygain_album: draft.replaygain_album,
-            rating: draft.rating.unwrap_or(0),
-            play_count: 0,
-            last_played: None,
-            starred: false,
-            musicbrainz_recording_id: None,
-            added_at: Some(now),
-        };
-        let track_id = worker.insert_track(track).await?;
-        for genre in &draft.genres {
-            let genre_id = worker.get_or_create_genre(genre.clone()).await?;
-            worker.link_track_genre(track_id, genre_id).await?;
-        }
-        // People credits (19b-iii): resolve into the shared artists rows, so a
-        // credited name shares one namespace and sort discipline with artists.
-        for credit in &draft.credits {
-            let artist_id = worker
-                .get_or_create_artist(
-                    credit.name.clone(),
-                    crate::names::derive_sort_name(&credit.name),
-                    None,
-                )
-                .await?;
-            worker
-                .link_track_credit(track_id, artist_id, credit.role)
-                .await?;
-        }
-        ops.push(MoveOp {
-            track_id: Some(track_id),
-            album_id: Some(album_id),
-            book_id: None,
-            src,
-            dst: root.join(&rel),
-            db_old: Some(src_str),
-            db_new: Some(rel.to_string_lossy().into_owned()),
-        });
-        // The claimed .lrc rides the same journal as a pure file move (no
-        // track/album/book id, both db paths `None`): the journal reverts it
-        // with the audio on undo, and its `apply_db_path` is a no-op in both
-        // directions because the sidecar carries no DB meaning (issue #9).
-        if let Some(lrc) = lyrics {
-            ops.push(MoveOp {
-                track_id: None,
-                album_id: None,
-                book_id: None,
-                src: lrc,
-                dst: root.join(&rel).with_extension("lrc"),
-                db_old: None,
-                db_new: None,
+    let prepared = worker
+        .prepare_music_import(ImportBatch {
+            albums: planned_albums,
+            tracks: planned_tracks,
+            opts: opts.clone(),
+        })
+        .await;
+    let PreparedImport {
+        albums: planned_albums,
+        album_ids,
+        artists,
+        tracks,
+        job_id,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(Error::MoveRefused(conflicts)) => {
+            return Ok(ImportReport {
+                files_scanned,
+                skipped_unreadable,
+                conflicts,
+                ..Default::default()
             });
         }
-    }
-
-    // Sidecar covers ride the same journal in move mode (one op per claimed
-    // sidecar): the file is consumed like the audio, so the source folder is
-    // left clean, a crash rolls forward, and undo moves it back. The op is
-    // cover-shaped (`album_id` set, no `track_id`): the journal rewrites
-    // `albums.cover_path` under its guard on undo.
-    for (idx, pa) in planned_albums.iter().enumerate() {
-        if let (Some(sidecar), Some(folder_rel)) = (&pa.sidecar, &pa.folder_rel) {
-            let name = sidecar
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_default();
-            let rel = folder_rel.join(&name);
-            ops.push(MoveOp {
-                track_id: None,
-                album_id: Some(album_ids[idx]),
-                book_id: None,
-                src: sidecar.clone(),
-                dst: root.join(&rel),
-                // No managed cover existed before the import: the post-move
-                // write below records the pointer, and undo clears it.
-                db_old: None,
-                db_new: Some(rel.to_string_lossy().into_owned()),
-            });
-        }
-    }
-
-    let job_id = mover::apply(
-        worker,
-        pool,
-        MoveKind::Import,
-        opts.mode,
-        root,
-        now.timestamp(),
-        ops,
-    )
-    .await?;
+        Err(e) => return Err(e),
+    };
+    mover::run_job(worker, pool, job_id).await?;
 
     // Cover to disk (Phase 5d): the move has created the album folders, so write
     // each album's cover.jpg and record its path. Best-effort: a cover failure
@@ -489,7 +365,7 @@ pub async fn import_folder(
     Ok(ImportReport {
         files_scanned,
         skipped_unreadable,
-        artists: artist_ids.len(),
+        artists,
         albums: album_ids.len(),
         tracks,
         job_id: Some(job_id),
@@ -497,10 +373,265 @@ pub async fn import_folder(
     })
 }
 
+fn require_utf8_path(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("import path must be valid UTF-8: {}", path.display()),
+        ))
+    })
+}
+
+pub(crate) struct ImportBatch {
+    albums: Vec<PlannedAlbum>,
+    tracks: Vec<PlannedTrack>,
+    opts: ImportOptions,
+}
+
+pub(crate) struct PreparedImport {
+    albums: Vec<PlannedAlbum>,
+    album_ids: Vec<i64>,
+    artists: usize,
+    tracks: usize,
+    job_id: i64,
+}
+
+impl ImportBatch {
+    /// Commit imported rows together with the move journal. Any refusal before
+    /// journaling rolls back the whole import, including metadata backfills.
+    pub(crate) fn prepare(self, conn: &mut rusqlite::Connection) -> Result<PreparedImport> {
+        let Self {
+            albums: planned_albums,
+            tracks: planned_tracks,
+            opts,
+        } = self;
+        let root = &opts.library_root;
+        let tx = conn.transaction()?;
+        let now = Utc::now();
+        let mut album_ids = Vec::with_capacity(planned_albums.len());
+        let mut artist_ids = std::collections::HashSet::new();
+
+        for pa in &planned_albums {
+            let album_artist_id = match &pa.album_artist {
+                Some(a) => {
+                    let id = writes::get_or_create_artist(&tx, &a.name, &a.sort, None)?;
+                    artist_ids.insert(id);
+                    Some(id)
+                }
+                None => None,
+            };
+            let folder_path = pa
+                .folder_rel
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let album = Album {
+                id: 0,
+                title: pa.title.clone().unwrap_or_else(|| "Unknown Album".into()),
+                album_artist_id,
+                shelf_genre: Some(pa.shelf_genre.clone()),
+                year: pa.year,
+                release_date: None,
+                musicbrainz_release_id: None,
+                cover_path: None,
+                accent_rgb: pa.accent,
+                folder_path,
+                added_at: Some(now),
+            };
+            album_ids.push(writes::get_or_create_album(&tx, &album)?);
+        }
+
+        let tracks = planned_tracks.len();
+        let mut ops = Vec::with_capacity(planned_tracks.len());
+        for pt in planned_tracks {
+            let PlannedTrack {
+                album_idx,
+                draft,
+                artist: track_artist,
+                rel,
+                lyrics,
+            } = pt;
+            let artist_id = match track_artist {
+                Some(a) => {
+                    let id = writes::get_or_create_artist(&tx, &a.name, &a.sort, None)?;
+                    artist_ids.insert(id);
+                    Some(id)
+                }
+                None => None,
+            };
+            let album_id = album_ids[album_idx];
+            let src = draft.source_path.clone();
+            let src_str = src.to_string_lossy().into_owned();
+            let track = Track {
+                id: 0,
+                album_id: Some(album_id),
+                artist_id,
+                title: draft.title.clone().unwrap_or_else(|| "Untitled".into()),
+                track_no: draft.track_no.map(|n| n as i32),
+                disc_no: draft.disc_no.map(|n| n as i32),
+                duration: draft.duration,
+                file_path: src_str.clone(), // source for now; the mover sets the managed path
+                format: draft.format.clone(),
+                bitrate: draft.bitrate.map(|b| b as i32),
+                sample_rate: draft.sample_rate.map(|s| s as i32),
+                replaygain_track: draft.replaygain_track,
+                replaygain_album: draft.replaygain_album,
+                rating: draft.rating.unwrap_or(0),
+                play_count: 0,
+                last_played: None,
+                starred: false,
+                musicbrainz_recording_id: None,
+                added_at: Some(now),
+            };
+            let track_id = writes::insert_track(&tx, &track)?;
+            for genre in &draft.genres {
+                let genre_id = writes::get_or_create_genre(&tx, genre)?;
+                writes::link_track_genre(&tx, track_id, genre_id)?;
+            }
+            // People credits (19b-iii): resolve into the shared artists rows, so a
+            // credited name shares one namespace and sort discipline with artists.
+            for credit in &draft.credits {
+                let artist_id = writes::get_or_create_artist(
+                    &tx,
+                    &credit.name,
+                    &crate::names::derive_sort_name(&credit.name),
+                    None,
+                )?;
+                writes::link_track_credit(&tx, track_id, artist_id, credit.role)?;
+            }
+            ops.push(MoveOp {
+                track_id: Some(track_id),
+                album_id: Some(album_id),
+                book_id: None,
+                src,
+                dst: root.join(&rel),
+                db_old: Some(src_str),
+                db_new: Some(rel.to_string_lossy().into_owned()),
+            });
+            // The claimed .lrc rides the same journal as a pure file move (no
+            // track/album/book id, both db paths `None`): the journal reverts it
+            // with the audio on undo, and its `apply_db_path` is a no-op in both
+            // directions because the sidecar carries no DB meaning (issue #9).
+            if let Some(lrc) = lyrics {
+                ops.push(MoveOp {
+                    track_id: None,
+                    album_id: None,
+                    book_id: None,
+                    src: lrc,
+                    dst: root.join(&rel).with_extension("lrc"),
+                    db_old: None,
+                    db_new: None,
+                });
+            }
+        }
+
+        // Sidecar covers ride the same journal in move mode (one op per claimed
+        // sidecar): the file is consumed like the audio, so the source folder is
+        // left clean, a crash rolls forward, and undo moves it back. The op is
+        // cover-shaped (`album_id` set, no `track_id`): the journal rewrites
+        // `albums.cover_path` under its guard on undo.
+        for (idx, pa) in planned_albums.iter().enumerate() {
+            if let (Some(sidecar), Some(folder_rel)) = (&pa.sidecar, &pa.folder_rel) {
+                let name = sidecar
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                let rel = folder_rel.join(&name);
+                ops.push(MoveOp {
+                    track_id: None,
+                    album_id: Some(album_ids[idx]),
+                    book_id: None,
+                    src: sidecar.clone(),
+                    dst: root.join(&rel),
+                    // No managed cover existed before the import: the post-move
+                    // write below records the pointer, and undo clears it.
+                    db_old: None,
+                    db_new: Some(rel.to_string_lossy().into_owned()),
+                });
+            }
+        }
+
+        let plan = mover::plan(ops);
+        if plan.is_blocked() {
+            return Err(Error::MoveRefused(plan.conflicts));
+        }
+        let job_id = mover::journal::insert_job(
+            &tx,
+            MoveKind::Import,
+            opts.mode,
+            require_utf8_path(root)?,
+            now.timestamp(),
+            &plan.ops,
+        )?;
+        tx.commit()?;
+        Ok(PreparedImport {
+            albums: planned_albums,
+            album_ids,
+            artists: artist_ids.len(),
+            tracks,
+            job_id,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn late_mover_refusal_rolls_back_the_import_and_journal() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let worker = crate::db::spawn_worker(db.clone()).unwrap();
+        let pool = ReadPool::new(db, 1).unwrap();
+        let source = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/audio/sample.mp3"
+        ));
+        let dest = PathBuf::from("Music/existing.mp3");
+        let root = dir.path().join("library");
+        assert!(precheck_conflicts(vec![(source.clone(), root.join(&dest))]).is_empty());
+        std::fs::create_dir_all(root.join("Music")).unwrap();
+        std::fs::write(root.join(&dest), b"arrived after planning").unwrap();
+        let batch = ImportBatch {
+            albums: vec![PlannedAlbum {
+                title: Some("Fixture".into()),
+                album_artist: None,
+                shelf_genre: "Jazz".into(),
+                year: None,
+                accent: None,
+                cover: None,
+                sidecar: None,
+                folder_rel: Some("Music".into()),
+            }],
+            tracks: vec![PlannedTrack {
+                album_idx: 0,
+                draft: read_track(&source).unwrap(),
+                artist: None,
+                rel: dest.clone(),
+                lyrics: None,
+            }],
+            opts: ImportOptions {
+                library_root: root.clone(),
+                mode: MoveMode::Copy,
+            },
+        };
+        assert!(matches!(
+            worker.prepare_music_import(batch).await,
+            Err(Error::MoveRefused(_))
+        ));
+        let conn = pool.open().unwrap();
+        let counts = crate::db::library_counts(&conn).unwrap();
+        assert_eq!((counts.artists, counts.albums, counts.tracks), (0, 0, 0));
+        assert!(mover::journal::in_progress_jobs(&conn).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(root.join(dest)).unwrap(),
+            b"arrived after planning"
+        );
+        drop(conn);
+        worker.shutdown_ack().await.unwrap();
+    }
 
     #[test]
     fn the_precheck_reports_a_source_that_vanished() {

@@ -21,15 +21,15 @@ const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 /// memory track the file size and blow the spec §13 budget.
 const MMAP_SIZE: i64 = 256 * 1024 * 1024;
 
-/// How long a reader waits out the brief exclusive window of a WAL checkpoint
-/// before failing with `SQLITE_BUSY`.
-const READER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a connection waits out a transient lock before returning `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn open_writer(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     apply_writer_pragmas(&conn)?;
     crate::debug::install_sql_profiler(&mut conn, crate::debug::SqlRole::Writer);
     Ok(conn)
@@ -40,7 +40,7 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(READER_BUSY_TIMEOUT)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     crate::debug::install_sql_profiler(&mut conn, crate::debug::SqlRole::Reader);
     Ok(conn)
 }
@@ -87,6 +87,12 @@ mod tests {
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
             .unwrap();
         assert_eq!(journal_size_limit, JOURNAL_SIZE_LIMIT);
+
+        let busy_timeout: u128 = u128::from(
+            conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+        );
+        assert_eq!(busy_timeout, BUSY_TIMEOUT.as_millis());
     }
 
     #[test]

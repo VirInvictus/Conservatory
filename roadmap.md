@@ -132,6 +132,8 @@ The headline risk (spec §5.4, CLAUDE.md hard rule). Release-blocking, not nice-
 - [x] CLI: `import` (copy default, `--move`), `organize` (re-render from DB; dry-run/`--apply`/`--undo`), `shelf-genre-set` (spec §9). Output `--tsv` (default) / `--json` / `--human`. (`tag set` deferred to the Phase 5a editor; `--json` is a compact numeric summary until serde is signed off.)
 - [x] Tests: `tests/import.rs` (end-to-end import of the committed per-format fixtures into a managed tree; copy keeps sources / move consumes them; re-import refused and DB unchanged; `shelf-genre-set` then `organize` moves the album) + the resolver/scan unit tests. Verified by hand against two real albums (mp3 + opus) from the library.
 
+v0.10.3 (2026-12-11) made import rows and the journal commit together, stopped recursive scans at symlink cycles, and confined undo to completed operations.
+
 *Usable artifact:* **the manager is usable headless.** `conservatory-cli import <db> <folder> <root>` gives an organized, database-owned library; `organize`/`shelf-genre-set` re-shelve it.
 
 ---
@@ -655,9 +657,11 @@ Modeled on Lattice's `--testFLAC` / `--testMP3` / `--testOpus` / `--testWAV` / `
 
 Modeled on Lattice's `--duplicates` (four-section report).
 
-- [x] A four-tier dupe report (`conservatory-core/src/dedup.rs`, v0.0.64): exact albums (`(norm artist, norm album)` in >1 folder), within-album multi-format (`(track_no, norm title)` in >1 file extension), fuzzy similar-name candidates (a hand-rolled difflib `SequenceMatcher.ratio()` port over the loose album key, threshold 0.85, skipping exact-tier pairs), and track-level cross-album (`(norm artist, norm title)` across ≥2 albums, clustered by duration Δ ≤ 2 s so a studio and a live take surface apart). Normalization mirrors Lattice exactly: NFKC (the new `unicode-normalization` dep, signed off), quote/dash folding, whitespace collapse, lowercase; the loose key adds `feat.`/`ft.`/`featuring` and trailing-paren stripping. DB-canonical: a Lattice "directory" maps to an album (the managed folder); one `dedup_rows` read feeds all four tiers.
+- [x] A four-tier dupe report (`conservatory-core/src/dedup.rs`, v0.0.64): exact albums (`(norm artist, norm album)` in >1 folder), within-album multi-format (`(disc_no, track_no, norm title)` in >1 file extension), fuzzy similar-name candidates (a hand-rolled difflib `SequenceMatcher.ratio()` port over the loose album key, threshold 0.85, skipping exact-tier pairs), and track-level cross-album (`(norm artist, norm title)` across ≥2 albums, clustered by duration Δ ≤ 2 s so a studio and a live take surface apart). Normalization mirrors Lattice exactly: NFKC (the new `unicode-normalization` dep, signed off), quote/dash folding, whitespace collapse, lowercase; the loose key adds `feat.`/`ft.`/`featuring` and trailing-paren stripping. DB-canonical: a Lattice "directory" maps to an album (the managed folder); one `dedup_rows` read feeds all four tiers.
 - [x] CLI: `duplicates <db> [--tier exact|multiformat|similar|tracks ...] [--format human|tsv|json]`. Report only (cleanup goes through `organize`, the Phase 2c mover); exit 0.
 - [x] Tests: each tier against a planted `DedupRow` set (album in two folders → exact; flac+mp3 → multi-format; "Album" vs "Album (Remastered)" → similar; one recording in two albums, with a live take splitting off by duration → tracks); the `norm_key`/`loose_key` Lattice vectors; the difflib `ratio` parity (`ratio("abcd","abce") == 0.75`). End-to-end on the real `testdata/albums/`: a clean two-album library reports zero (no false positives). **Note: the importer is album-aware (`get_or_create_album` reuses by artist+title and refuses a path conflict), so an on-disk exact duplicate cannot arise from a plain re-import; the tiers are proven by the unit fixtures.**
+
+v0.10.3 (2026-12-11) added compilation albums to exact and similar reports and made multi-format detection disc-aware.
 
 *Usable artifact:* `conservatory-cli duplicates <db>` finds duplicate albums and tracks across the managed library (v0.0.64).
 

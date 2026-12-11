@@ -33,6 +33,7 @@ pub mod reorg;
 pub mod sidecar;
 pub mod tags;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub use chapters::ChapterDraft;
@@ -162,20 +163,25 @@ fn collect_audio(path: &Path) -> Result<Vec<PathBuf>> {
         }
         return Ok(out);
     }
-    walk(path, &mut out)?;
+    walk(path, &mut out, &mut HashSet::new())?;
     out.sort();
     Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, ancestors: &mut HashSet<PathBuf>) -> Result<()> {
+    let canonical = dir.canonicalize()?;
+    if !ancestors.insert(canonical.clone()) {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            walk(&path, out)?;
+            walk(&path, out, ancestors)?;
         } else if is_audiobook_audio(&path) {
             out.push(path);
         }
     }
+    ancestors.remove(&canonical);
     Ok(())
 }
 
@@ -195,7 +201,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Returns the roots sorted, deterministic order. Pure: reads directory
 /// entries only.
 pub fn discover_book_roots(root: &Path) -> Result<Vec<PathBuf>> {
-    fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>, ancestors: &mut HashSet<PathBuf>) -> Result<()> {
+        let canonical = dir.canonicalize()?;
+        if !ancestors.insert(canonical.clone()) {
+            return Ok(());
+        }
         let mut has_audio = false;
         let mut subdirs = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -210,13 +220,14 @@ pub fn discover_book_roots(root: &Path) -> Result<Vec<PathBuf>> {
             out.push(dir.to_path_buf());
         }
         for d in subdirs {
-            collect(&d, out)?;
+            collect(&d, out, ancestors)?;
         }
+        ancestors.remove(&canonical);
         Ok(())
     }
 
     let mut candidates = Vec::new();
-    collect(root, &mut candidates)?;
+    collect(root, &mut candidates, &mut HashSet::new())?;
 
     let mut roots: Vec<PathBuf> = candidates
         .into_iter()
@@ -315,6 +326,30 @@ mod tests {
             vec!["b".to_string()]
         );
         assert!(first_nonempty(vec![vec![], vec![]]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_and_book_read_skip_a_directory_cycle() {
+        let root = tempfile::tempdir().unwrap();
+        let book = root.path().join("Book");
+        std::fs::create_dir(&book).unwrap();
+        let audio = book.join("chapter.mp3");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../conservatory-core/tests/fixtures/audio/sample.mp3"
+            ),
+            &audio,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("..", book.join("loop")).unwrap();
+        assert_eq!(
+            discover_book_roots(root.path()).unwrap(),
+            vec![book.clone()]
+        );
+        assert_eq!(collect_audio(&book).unwrap(), vec![audio]);
+        assert_eq!(read_book(&book).unwrap().chapters.len(), 1);
     }
 
     #[test]

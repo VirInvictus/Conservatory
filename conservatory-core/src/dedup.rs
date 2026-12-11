@@ -247,9 +247,11 @@ impl DuplicateReport {
     }
 }
 
+type AlbumKey = (Option<String>, String);
+
 /// One distinct album, collapsed from its tracks.
 struct AlbumInfo {
-    artist: String,
+    artist: Option<String>,
     title: String,
     folder: String,
 }
@@ -262,7 +264,7 @@ pub fn find_duplicates(rows: &[DedupRow], opts: &DedupOptions) -> DuplicateRepor
     for r in rows {
         if let Some(id) = r.album_id {
             albums.entry(id).or_insert_with(|| AlbumInfo {
-                artist: r.album_artist.clone().unwrap_or_default(),
+                artist: r.album_artist.clone(),
                 title: r.album_title.clone().unwrap_or_default(),
                 folder: r.album_folder.clone().unwrap_or_default(),
             });
@@ -270,15 +272,15 @@ pub fn find_duplicates(rows: &[DedupRow], opts: &DedupOptions) -> DuplicateRepor
     }
 
     // The set of exact-duplicate album keys, shared by tiers 1 and 3.
-    let mut by_album_key: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    let mut by_album_key: HashMap<AlbumKey, Vec<i64>> = HashMap::new();
     for (id, a) in &albums {
-        let (na, nt) = (norm_key(&a.artist), norm_key(&a.title));
-        if na.is_empty() || nt.is_empty() {
+        let (na, nt) = (a.artist.as_deref().map(norm_key), norm_key(&a.title));
+        if na.as_deref() == Some("") || nt.is_empty() {
             continue;
         }
         by_album_key.entry((na, nt)).or_default().push(*id);
     }
-    let exact_keys: BTreeSet<(String, String)> = by_album_key
+    let exact_keys: BTreeSet<AlbumKey> = by_album_key
         .iter()
         .filter(|(_, ids)| ids.len() > 1)
         .map(|(k, _)| k.clone())
@@ -302,7 +304,7 @@ pub fn find_duplicates(rows: &[DedupRow], opts: &DedupOptions) -> DuplicateRepor
 
 fn tier_exact(
     albums: &BTreeMap<i64, AlbumInfo>,
-    by_album_key: &HashMap<(String, String), Vec<i64>>,
+    by_album_key: &HashMap<AlbumKey, Vec<i64>>,
 ) -> Vec<ExactAlbumDupe> {
     let mut out = Vec::new();
     for (_, ids) in by_album_key.iter().filter(|(_, ids)| ids.len() > 1) {
@@ -310,7 +312,10 @@ fn tier_exact(
         let mut folders: Vec<String> = ids.iter().map(|id| albums[id].folder.clone()).collect();
         folders.sort();
         out.push(ExactAlbumDupe {
-            artist: first.artist.clone(),
+            artist: first
+                .artist
+                .clone()
+                .unwrap_or_else(|| "Various Artists".into()),
             album: first.title.clone(),
             folders,
         });
@@ -336,20 +341,19 @@ fn tier_multiformat(rows: &[DedupRow]) -> Vec<MultiformatDupe> {
         if formats.len() < 2 {
             continue;
         }
-        // Group this album's tracks by (track_no, normalized title); a key in
-        // >1 format (extension) is a multi-format duplicate.
-        let mut by_key: BTreeMap<(Option<u32>, String), BTreeMap<String, String>> = BTreeMap::new();
+        // A key in more than one format is a multi-format duplicate.
+        let mut by_key = BTreeMap::<_, BTreeMap<String, String>>::new();
         for t in tracks {
             let Some(ext) = file_ext(&t.file_path) else {
                 continue;
             };
-            let key = (t.track_no, norm_key(&t.title));
+            let key = (t.disc_no, t.track_no, norm_key(&t.title));
             by_key
                 .entry(key)
                 .or_default()
                 .insert(ext, t.file_path.clone());
         }
-        for ((track_no, title), files) in by_key {
+        for ((_, track_no, title), files) in by_key {
             if files.len() > 1 {
                 out.push(MultiformatDupe {
                     album_folder: folder.clone(),
@@ -365,15 +369,15 @@ fn tier_multiformat(rows: &[DedupRow]) -> Vec<MultiformatDupe> {
 
 fn tier_similar(
     albums: &BTreeMap<i64, AlbumInfo>,
-    exact_keys: &BTreeSet<(String, String)>,
+    exact_keys: &BTreeSet<AlbumKey>,
     threshold: f64,
 ) -> Vec<SimilarAlbums> {
     // Group eligible albums by normalized artist (skipping exact-tier dupes and
     // empty keys), carrying the loose title for the ratio.
-    let mut by_artist: BTreeMap<String, Vec<(&AlbumInfo, String)>> = BTreeMap::new();
+    let mut by_artist = BTreeMap::<_, Vec<(&AlbumInfo, String)>>::new();
     for a in albums.values() {
-        let na = norm_key(&a.artist);
-        if na.is_empty() {
+        let na = a.artist.as_deref().map(norm_key);
+        if na.as_deref() == Some("") {
             continue;
         }
         if exact_keys.contains(&(na.clone(), norm_key(&a.title))) {
@@ -394,7 +398,7 @@ fn tier_similar(
                 let r = if la == lb { 1.0 } else { ratio(la, lb) };
                 if r >= threshold {
                     out.push(SimilarAlbums {
-                        artist: artist.clone(),
+                        artist: artist.clone().unwrap_or_else(|| "Various Artists".into()),
                         ratio: r,
                         a: AlbumRef {
                             title: a.title.clone(),
@@ -605,6 +609,69 @@ mod tests {
         let rep = find_duplicates(&rows, &DedupOptions::default());
         assert_eq!(rep.exact_albums.len(), 1);
         assert_eq!(rep.exact_albums[0].folders.len(), 2);
+    }
+
+    #[test]
+    fn compilation_duplicates_share_the_missing_artist_bucket() {
+        let compilation = |id, folder, title| {
+            let mut track = row(
+                id,
+                folder,
+                "",
+                title,
+                Some(1),
+                "Song",
+                None,
+                "one.flac",
+                None,
+            );
+            track.album_artist = None;
+            track
+        };
+        let rows = [
+            compilation(1, "a", "Songs of the Summer"),
+            compilation(2, "b", "Songs of the Summer"),
+            compilation(3, "c", "Evening Themes"),
+            compilation(4, "d", "Evening Themes (Deluxe)"),
+        ];
+        let opts = DedupOptions {
+            similar_threshold: 0.5,
+            ..DedupOptions::default()
+        };
+        let report = find_duplicates(&rows, &opts);
+        assert_eq!(report.exact_albums.len(), 1);
+        assert_eq!(report.exact_albums[0].folders, ["a", "b"]);
+        assert_eq!(report.similar_albums.len(), 1);
+        assert_eq!(report.similar_albums[0].a.folder, "c");
+        assert_eq!(report.similar_albums[0].b.folder, "d");
+    }
+
+    #[test]
+    fn equal_track_numbers_on_different_discs_are_not_format_duplicates() {
+        let a = row(
+            1,
+            "Album",
+            "Artist",
+            "Album",
+            Some(1),
+            "Intro",
+            None,
+            "CD1/01.flac",
+            None,
+        );
+        let mut b = row(
+            1,
+            "Album",
+            "Artist",
+            "Album",
+            Some(1),
+            "Intro",
+            None,
+            "CD2/01.mp3",
+            None,
+        );
+        b.disc_no = Some(2);
+        assert!(tier_multiformat(&[a, b]).is_empty());
     }
 
     #[test]

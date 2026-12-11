@@ -6,7 +6,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust-blue" alt="Language: Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/GTK-4.14%2B-4a86cf" alt="GTK 4.14+">
-  <img src="https://img.shields.io/badge/status-v0.10.2%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.2, in development">
+  <img src="https://img.shields.io/badge/status-v0.10.3%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.3, in development">
 </p>
 
 ---
@@ -158,7 +158,7 @@ Five workspace crates, plus the shared `vir-search` and `vir-gtk` libraries cons
 
 ## Project status
 
-**v0.10.2. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
+**v0.10.3. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
 
 Shipped, by phase (the [roadmap](roadmap.md) carries the sub-phase detail, the [patchnotes](patchnotes.md) the per-release notes):
 
@@ -190,6 +190,8 @@ Shipped, by phase (the [roadmap](roadmap.md) carries the sub-phase detail, the [
 - **0.10.2, scrobble duration floor:** unknown-duration EOF no longer bypasses the floor; four-minute stream eligibility is preserved.
 
 Not built yet: the 1.0 endgame. The real-library verification session has run (the move-safety pass passed; the 50k memory gate measured over budget), and the tracker issues from that session are resolved: 0.9.2 cleared the three engine-side defects (#7, #8, #9) and 0.10.0 cleared the facet-latency one (#10). The 50k idle memory budget (§13) remains the open gate item: 230 MB measured against the 200 MB budget, attributed to per-row content, with the row-object diet as the remaining lane. What also remains is the sandboxed install-and-run pass, the screenshots, and the Flathub submission. The roadmap has the full picture.
+
+- **0.10.3, keep imports and undo consistent:** Imports and undo preserve file and database paths, and duplicate reports cover compilation albums and multiple discs.
 
 ## Documentation
 

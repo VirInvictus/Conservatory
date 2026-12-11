@@ -108,6 +108,20 @@ pub(crate) fn create_job(
     ops: &[MoveOp],
 ) -> Result<i64> {
     let tx = conn.transaction()?;
+    let job_id = insert_job(&tx, kind, mode, library_root, created_at, ops)?;
+    tx.commit()?;
+    Ok(job_id)
+}
+
+/// Write a job inside the caller's open transaction.
+pub(crate) fn insert_job(
+    tx: &rusqlite::Transaction<'_>,
+    kind: MoveKind,
+    mode: MoveMode,
+    library_root: &str,
+    created_at: i64,
+    ops: &[MoveOp],
+) -> Result<i64> {
     tx.execute(
         "INSERT INTO move_jobs (kind, mode, library_root, state, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -142,7 +156,6 @@ pub(crate) fn create_job(
             ],
         )?;
     }
-    tx.commit()?;
     Ok(job_id)
 }
 

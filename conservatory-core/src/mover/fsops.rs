@@ -14,9 +14,10 @@
 //! both copies of a cross-filesystem move-back in place and the retry must
 //! complete over its own copy.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MoveMode;
 
@@ -24,6 +25,7 @@ use super::MoveMode;
 /// recognisable partial file next to the destination rather than a half-written
 /// destination.
 const PART_SUFFIX: &str = ".conservatory-part";
+static NEXT_PART: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a move's rename may replace a destination that already exists.
 /// Forward operations (`relocate`) refuse; the undo retry (`revert`) allows,
@@ -79,7 +81,7 @@ fn relocate_inner(src: &Path, dst: &Path, mode: MoveMode, overwrite: Overwrite) 
             ensure_parent(dst)?;
             match mode {
                 MoveMode::Move => move_one(src, dst, meta.len(), overwrite),
-                MoveMode::Copy => copy_one(src, dst, meta.len()),
+                MoveMode::Copy => copy_one(src, dst, fs::metadata(src)?.len()),
             }
         }
         // Source gone: only a success if the destination is already in place
@@ -107,6 +109,7 @@ fn move_one(src: &Path, dst: &Path, src_len: u64, overwrite: Overwrite) -> io::R
             Ok(())
         }
         Err(e) if is_cross_device(&e) => {
+            let src_len = fs::metadata(src)?.len();
             // Cross-filesystem replay: a crash between the copy and the source
             // removal leaves both copies in place. A destination matching the
             // source by size is the completed copy (the crate's size-match
@@ -116,8 +119,8 @@ fn move_one(src: &Path, dst: &Path, src_len: u64, overwrite: Overwrite) -> io::R
             // it instead of clobbering. An allowed overwrite (the undo retry)
             // re-copies over its own file, as before.
             if overwrite == Overwrite::Refused && dst.try_exists()? {
-                let dst_len = fs::metadata(dst)?.len();
-                if dst_len == src_len {
+                let meta = fs::symlink_metadata(dst)?;
+                if meta.is_file() && meta.len() == src_len {
                     tracing::debug!(target: "conservatory::io", src = %src.display(), dst = %dst.display(), "mover: cross-device copy already complete (replay); removing source");
                     return fs::remove_file(src);
                 }
@@ -129,7 +132,7 @@ fn move_one(src: &Path, dst: &Path, src_len: u64, overwrite: Overwrite) -> io::R
                     ),
                 ));
             }
-            copy_across(src, dst, src_len)?;
+            copy_across(src, dst, src_len, overwrite)?;
             tracing::debug!(target: "conservatory::io", src = %src.display(), "mover: remove source after cross-device copy");
             fs::remove_file(src)
         }
@@ -202,34 +205,45 @@ fn fallback_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
 fn copy_one(src: &Path, dst: &Path, src_len: u64) -> io::Result<()> {
     // Idempotent copy replay: a destination that already matches by size is
     // treated as done (the source is intact in copy mode, so we can re-check).
-    if dst.try_exists()? && fs::metadata(dst)?.len() == src_len {
-        return Ok(());
+    match fs::symlink_metadata(dst) {
+        Ok(meta) if meta.is_file() && meta.len() == src_len => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "destination {} appeared after the plan; refusing to overwrite",
+                    dst.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    copy_across(src, dst, src_len)
+    copy_across(src, dst, src_len, Overwrite::Refused)
 }
 
 /// Copy `src` to `dst` via a same-dir temp file, fsync, rename, then verify the
 /// size. Public to the crate so the cross-filesystem path is directly testable
 /// without a second filesystem. Leaves the source untouched.
-pub(crate) fn copy_across(src: &Path, dst: &Path, src_len: u64) -> io::Result<()> {
+fn copy_across(src: &Path, dst: &Path, src_len: u64, overwrite: Overwrite) -> io::Result<()> {
     ensure_parent(dst)?;
-    let temp = temp_path(dst)?;
+    let (temp, mut output) = create_temp(dst)?;
 
     let result = (|| -> io::Result<()> {
-        fs::copy(src, &temp)?;
-        let f = File::open(&temp)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&temp, dst)?;
-        // Verify: the destination must match the source size, or the copy is
-        // suspect and we refuse to leave it in place.
-        let dst_len = fs::metadata(dst)?.len();
-        if dst_len != src_len {
-            let _ = fs::remove_file(dst);
+        let mut input = File::open(src)?;
+        let copied_len = io::copy(&mut input, &mut output)?;
+        output.set_permissions(input.metadata()?.permissions())?;
+        output.sync_all()?;
+        drop(output);
+        if copied_len != src_len {
             return Err(io::Error::other(format!(
-                "copy verification failed: {} is {dst_len} bytes, expected {src_len}",
-                dst.display()
+                "copy verification failed: {} is {copied_len} bytes, expected {src_len}",
+                temp.display()
             )));
+        }
+        match overwrite {
+            Overwrite::Allowed => fs::rename(&temp, dst)?,
+            Overwrite::Refused => rename_no_replace(&temp, dst)?,
         }
         tracing::debug!(target: "conservatory::io", src = %src.display(), dst = %dst.display(), bytes = src_len, "mover: copy + fsync + rename");
         Ok(())
@@ -248,16 +262,24 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn temp_path(dst: &Path) -> io::Result<std::path::PathBuf> {
+fn create_temp(dst: &Path) -> io::Result<(PathBuf, File)> {
     let name = dst.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "relocate: destination has no file name",
         )
     })?;
-    let mut temp_name = name.to_os_string();
-    temp_name.push(PART_SUFFIX);
-    Ok(dst.with_file_name(temp_name))
+    loop {
+        let id = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = name.to_os_string();
+        temp_name.push(format!(".{}.{id}{PART_SUFFIX}", std::process::id()));
+        let path = dst.with_file_name(temp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// EXDEV (cross-device link) is how `rename` reports a cross-filesystem move.
@@ -331,6 +353,47 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"hello");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn copies_the_bytes_of_a_symlink_target() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.flac");
+        let src = dir.path().join("link.flac");
+        let dst = dir.path().join("copied.flac");
+        write(&target, b"target audio bytes");
+        std::os::unix::fs::symlink(&target, &src).unwrap();
+        relocate(&src, &dst, MoveMode::Copy).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"target audio bytes");
+        assert!(fs::symlink_metadata(&src).unwrap().is_symlink());
+
+        let cross = dir.path().join("cross.flac");
+        copy_across(
+            &src,
+            &cross,
+            fs::metadata(&src).unwrap().len(),
+            Overwrite::Refused,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&cross).unwrap(), b"target audio bytes");
+    }
+
+    #[test]
+    fn forward_copy_refuses_to_replace_another_file() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.flac");
+        let dst = dir.path().join("dst.flac");
+        write(&src, b"source");
+        write(&dst, b"existing");
+        let err = relocate(&src, &dst, MoveMode::Copy).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // Exercise the final rename race boundary directly.
+        let err = copy_across(&src, &dst, 6, Overwrite::Refused).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&dst).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn copy_across_copies_verifies_and_is_idempotent() {
         // Exercises the cross-filesystem branch directly (no second FS needed).
@@ -339,17 +402,26 @@ mod tests {
         let dst = dir.path().join("nested/dst.flac");
         write(&src, b"some bytes");
 
-        copy_across(&src, &dst, fs::metadata(&src).unwrap().len()).unwrap();
+        copy_across(
+            &src,
+            &dst,
+            fs::metadata(&src).unwrap().len(),
+            Overwrite::Allowed,
+        )
+        .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"some bytes");
         assert!(src.exists());
         // No stray temp file left behind.
-        assert!(
-            !dst.with_file_name(format!("dst.flac{PART_SUFFIX}"))
-                .exists()
-        );
+        assert_eq!(fs::read_dir(dst.parent().unwrap()).unwrap().count(), 1);
 
         // Re-copy over an existing destination is fine.
-        copy_across(&src, &dst, fs::metadata(&src).unwrap().len()).unwrap();
+        copy_across(
+            &src,
+            &dst,
+            fs::metadata(&src).unwrap().len(),
+            Overwrite::Allowed,
+        )
+        .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"some bytes");
     }
 

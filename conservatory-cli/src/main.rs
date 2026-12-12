@@ -390,6 +390,9 @@ enum Command {
         db: PathBuf,
         /// Snapshot file produced by `backup`.
         backup: PathBuf,
+        /// Allow replacing a corrupt target after validating the snapshot.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Export or import `.m3u` playlists (Phase 8d). `export` writes a selector
@@ -1395,7 +1398,7 @@ fn main() -> Result<()> {
             format,
         }) => run_stats_verb(db, root, top, format),
         Some(Command::Backup { db, out }) => block_on(run_backup(db, out)),
-        Some(Command::Restore { db, backup }) => block_on(run_restore(db, backup)),
+        Some(Command::Restore { db, backup, force }) => block_on(run_restore(db, backup, force)),
         Some(Command::Apestrip {
             db,
             root,
@@ -4293,8 +4296,8 @@ async fn run_backup(db: PathBuf, out: PathBuf) -> Result<()> {
 
 /// Replace the database from a snapshot, then reopen it so migrations run and
 /// the restored file is proven to open (spec §9's replace path).
-async fn run_restore(db: PathBuf, backup_path: PathBuf) -> Result<()> {
-    backup::restore(&db, &backup_path).context("restore")?;
+async fn run_restore(db: PathBuf, backup_path: PathBuf, force: bool) -> Result<()> {
+    backup::restore_with_options(&db, &backup_path, force).context("restore")?;
     let worker = spawn_worker(db.clone()).context("reopening restored database")?;
     let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let version: i32 = {

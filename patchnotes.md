@@ -1,5 +1,14 @@
 # Patch Notes
 
+## v0.10.4: validate snapshots before restore (2026-12-11)
+
+- Restore stages the snapshot beside the target and runs SQLite integrity
+  checks before it touches the live database or its WAL. A truncated snapshot
+  and aliases of the target are refused. (#20)
+- Use `conservatory-cli restore <db> <backup> --force` to replace a corrupt
+  target. Restore still refuses a busy database and preserves any nonempty
+  WAL it could not checkpoint. (#20)
+
 ## v0.10.3: keep imports and undo consistent (2026-12-11)
 
 - Copy import reads the bytes behind source symlinks and refuses conflicting

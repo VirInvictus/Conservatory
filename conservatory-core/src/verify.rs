@@ -87,6 +87,7 @@ pub fn verify_file(
         let out = Command::new("flac")
             .arg("-t")
             .arg("-s")
+            .arg("--")
             .arg(abs_path)
             .output()
             .map_err(|e| Error::Verify(format!("running flac (is it installed?): {e}")))?;

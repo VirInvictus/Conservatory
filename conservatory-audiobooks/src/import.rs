@@ -23,7 +23,7 @@
 //! [`import_book_tree`] walks a directory tree and imports every book folder
 //! it discovers, one single-book pipeline per root (the 2026-08-23 sweep).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -88,9 +88,8 @@ pub async fn import_book_tree(
 ) -> Result<Vec<BookImportReport>> {
     let roots = if source.is_dir() {
         let roots = discover_book_roots(source)?;
-        // A folder that holds audio directly (or is empty of audio) is the
-        // single-book call this function wraps; only a multi-book tree splits.
-        if roots.len() <= 1 {
+        // Retain a discovered subfolder even when it is the only book.
+        if roots.is_empty() {
             vec![source.to_path_buf()]
         } else {
             roots
@@ -346,22 +345,43 @@ fn plan_file_moves(
     folder_rel: &Path,
     book_dir_abs: &Path,
 ) -> Vec<FileMove> {
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for ch in &draft.chapters {
-        let db_old = ch.file_path.to_string_lossy().into_owned();
-        if !seen.insert(db_old.clone()) {
-            continue;
+    let paths: Vec<_> = draft
+        .chapters
+        .iter()
+        .map(|ch| ch.file_path.as_path())
+        .filter({
+            let mut seen = HashSet::new();
+            move |path| seen.insert(*path)
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for path in &paths {
+        *counts
+            .entry(path.file_name().unwrap_or_default().to_os_string())
+            .or_insert(0) += 1;
+    }
+    // Keep unique source names. Reserve them before assigning names to
+    // repeated basenames so the result fits in a flat managed book folder.
+    let mut used: HashSet<_> = counts.keys().cloned().collect();
+    let mut files = Vec::with_capacity(paths.len());
+    for (index, path) in paths.into_iter().enumerate() {
+        let original = path.file_name().unwrap_or_default();
+        let mut name = original.to_os_string();
+        if counts[original] > 1 {
+            let mut prefix = index + 1;
+            loop {
+                name = format!("{prefix:03} - ").into();
+                name.push(original);
+                if used.insert(name.clone()) {
+                    break;
+                }
+                prefix += 1;
+            }
         }
-        let name = ch
-            .file_path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
         files.push(FileMove {
-            src: ch.file_path.clone(),
+            src: path.to_path_buf(),
             dst: book_dir_abs.join(&name),
-            db_old,
+            db_old: path.to_string_lossy().into_owned(),
             db_new: folder_rel.join(&name).to_string_lossy().into_owned(),
         });
     }

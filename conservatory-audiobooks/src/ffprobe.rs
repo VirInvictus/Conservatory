@@ -37,6 +37,7 @@ pub fn ffprobe_available() -> bool {
 pub fn probe_chapters(path: &Path) -> Result<Vec<RawChapter>> {
     let output = Command::new("ffprobe")
         .args(["-v", "quiet", "-print_format", "json", "-show_chapters"])
+        .arg("-i")
         .arg(path)
         .output()
         .map_err(|e| {

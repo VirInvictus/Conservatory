@@ -1,5 +1,14 @@
 # Patch Notes
 
+## v0.10.6: keep audiobook parts and sidecars together (2026-12-11)
+
+- Import an author folder with a single book and keep the book's sidecars and
+  metadata. Disc and part order are deterministic, and repeated filenames on
+  different discs get distinct names in the managed book folder. (#36)
+- OPF descriptions keep CDATA and nested text. ffprobe and FLAC verification
+  mark the filename argument explicitly. Book reorganization checks that
+  chapter and cover paths stay inside the library before it plans a move. (#37)
+
 ## v0.10.5: fix queue replacement, ratings, and cover repaint (2026-12-11)
 
 - Play-now replaces the queue in order, including selections that span

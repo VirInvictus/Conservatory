@@ -233,7 +233,7 @@ pub fn discover_book_roots(root: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .map(|dir| {
             let mut cur = dir;
-            while is_disc_dir(&cur) {
+            while cur != root && is_disc_dir(&cur) {
                 match cur.parent() {
                     Some(p) => cur = p.to_path_buf(),
                     None => break,
@@ -261,23 +261,24 @@ pub fn discover_book_roots(root: &Path) -> Result<Vec<PathBuf>> {
 /// followed by a number, or a purely numeric name of up to three digits
 /// (longer numeric names are book titles, the `1984` precedent).
 fn is_disc_dir(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let name = name.trim().to_ascii_lowercase();
+    disc_number(dir).is_some()
+}
+
+fn disc_number(dir: &Path) -> Option<u32> {
+    let name = dir.file_name()?.to_str()?.trim().to_ascii_lowercase();
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     if digits(&name) {
-        return name.len() <= 3;
+        return (name.len() <= 3).then(|| name.parse().ok()).flatten();
     }
     for prefix in ["cd", "disc", "disk", "part", "pt"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             let rest = rest.trim_start_matches([' ', '-', '_', '.']);
             if digits(rest) {
-                return true;
+                return rest.parse().ok();
             }
         }
     }
-    false
+    None
 }
 
 const AUDIO_EXTS: &[&str] = &["m4b", "m4a", "mp3", "opus", "ogg", "flac", "aac", "wav"];

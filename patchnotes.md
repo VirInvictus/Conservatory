@@ -1,5 +1,15 @@
 # Patch Notes
 
+## v0.10.5: fix queue replacement, ratings, and cover repaint (2026-12-11)
+
+- Play-now replaces the queue in order, including selections that span
+  multiple database insert batches. (#26)
+- Rating a track compares the clicked star with the saved rating. Cancelling a
+  drag clears its preview, and cover thumbnails update after a cold decode
+  only if the cell still shows that cover. (#29)
+- The player quotes file and URL arguments and refuses embedded line breaks
+  or NUL before handing them to libmpv. (#31)
+
 ## v0.10.4: validate snapshots before restore (2026-12-11)
 
 - Restore stages the snapshot beside the target and runs SQLite integrity

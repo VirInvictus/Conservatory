@@ -977,6 +977,8 @@ Right-click context menus, the single most glaring gap (before this the only poi
 
 ### Phase 16b: Click-to-rate ✅ (v0.1.4)
 
+v0.10.5 (2026-12-11) restored click-to-set and click-to-clear against the saved rating. A cancelled drag clears its preview.
+
 The rating column's stars are now clickable (Apple's "click in the rating column"), writing a single-track rating through a targeted row repaint rather than a full reload.
 
 - [x] A primary-click gesture on the star row maps the pointer x across the five stars to a 1–5 rating; clicking the current top star clears it to 0 (the Apple toggle). The geometry is a pure `rating_from_click` helper with unit tests, and the press is claimed so it does not also select or activate (double-click play) the row.

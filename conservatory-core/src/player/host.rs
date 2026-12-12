@@ -307,6 +307,7 @@ impl MpvHost {
     /// applies the item's profile before playing). `loadfile` in its default
     /// replace mode also clears any prefetched playlist entry.
     pub fn load(&mut self, path: &str, profile: &MusicProfile) -> Result<()> {
+        let path = quote_arg(path)?;
         self.apply_profile(profile)?;
         // libmpv2's `command` builds a single command *string* (no array form),
         // so an unescaped path with spaces would split into multiple args. mpv's
@@ -314,7 +315,7 @@ impl MpvHost {
         // one literal argument, which is how we pass an arbitrary path through
         // command_string safely.
         self.mpv
-            .command("loadfile", &[&quote_arg(path)])
+            .command("loadfile", &[&path])
             .map_err(|e| Error::Player(format!("loadfile: {e}")))?;
         Ok(())
     }
@@ -326,7 +327,7 @@ impl MpvHost {
     /// the decision of *what* (and whether) to append.
     pub fn append_next(&mut self, path: &str) -> Result<()> {
         self.mpv
-            .command("loadfile", &[&quote_arg(path), "append"])
+            .command("loadfile", &[&quote_arg(path)?, "append"])
             .map_err(|e| Error::Player(format!("loadfile append: {e}")))
     }
 
@@ -521,7 +522,12 @@ fn map_end_reason(reason: EndFileReason) -> EndReason {
 /// Wrap `s` in a double-quoted mpv command token, backslash-escaping the two
 /// characters the quoted-string parser treats specially (`"` and `\`), so an
 /// arbitrary path passes through `command_string` as one literal argument.
-fn quote_arg(s: &str) -> String {
+fn quote_arg(s: &str) -> Result<String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return Err(Error::Player(
+            "playback source contains a line break or NUL".into(),
+        ));
+    }
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -531,7 +537,7 @@ fn quote_arg(s: &str) -> String {
         out.push(c);
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -540,9 +546,16 @@ mod tests {
 
     #[test]
     fn quotes_and_escapes_paths() {
-        assert_eq!(quote_arg("/m/a b.mp3"), "\"/m/a b.mp3\"");
-        assert_eq!(quote_arg(r#"/m/a"b.mp3"#), r#""/m/a\"b.mp3""#);
-        assert_eq!(quote_arg(r"/m/a\b.mp3"), r#""/m/a\\b.mp3""#);
+        assert_eq!(quote_arg("/m/a b.mp3").unwrap(), "\"/m/a b.mp3\"");
+        assert_eq!(quote_arg(r#"/m/a"b.mp3"#).unwrap(), r#""/m/a\"b.mp3""#);
+        assert_eq!(quote_arg(r"/m/a\b.mp3").unwrap(), r#""/m/a\\b.mp3""#);
+    }
+
+    #[test]
+    fn command_arguments_reject_line_breaks_and_nul() {
+        for path in ["a\nb.mp3", "a\rb.mp3", "a\0b.mp3"] {
+            assert!(quote_arg(path).is_err());
+        }
     }
 
     #[test]

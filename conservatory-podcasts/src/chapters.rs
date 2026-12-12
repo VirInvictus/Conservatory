@@ -65,13 +65,42 @@ pub fn parse_chapters_json(body: &str) -> Result<Vec<Chapter>> {
         .collect())
 }
 
+const MAX_CHAPTERS_BYTES: usize = 2 * 1024 * 1024;
+
 /// Fetch and parse the chapters JSON at `url`, sharing `client` with the feed
-/// fetcher's connection pool (a plain GET; chapters carry no conditional-GET
-/// bookkeeping). Returns the parsed chapter set, or an error the caller logs.
+/// fetcher's connection pool. Accepts a successful response with at most
+/// 2 MiB of chapter data.
 pub async fn fetch_chapters(client: &reqwest::Client, url: &str) -> Result<Vec<Chapter>> {
     tracing::debug!(target: "conservatory::net", url, "chapters: GET");
-    let body = client.get(url).send().await?.text().await?;
-    let chapters = parse_chapters_json(&body)?;
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    if !response.status().is_success() {
+        return Err(FetchError::Parse(format!(
+            "chapters request returned {}",
+            response.status()
+        )));
+    }
+    let too_large = || {
+        FetchError::Parse(format!(
+            "chapters response exceeds {MAX_CHAPTERS_BYTES} bytes"
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_CHAPTERS_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_CHAPTERS_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = std::str::from_utf8(&body)
+        .map_err(|e| FetchError::Parse(format!("chapters response is not UTF-8: {e}")))?;
+    let chapters = parse_chapters_json(body.trim_start_matches('\u{feff}'))?;
     tracing::debug!(target: "conservatory::net", url, count = chapters.len(), "chapters: parsed");
     Ok(chapters)
 }
@@ -79,6 +108,42 @@ pub async fn fetch_chapters(client: &reqwest::Client, url: &str) -> Result<Vec<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_http_errors_and_oversized_chapter_documents() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/unavailable"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/large"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b' '; MAX_CHAPTERS_BYTES + 1]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        assert!(
+            fetch_chapters(&client, &format!("{}/unavailable", server.uri()))
+                .await
+                .is_err()
+        );
+        let err = fetch_chapters(&client, &format!("{}/large", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "got: {err}");
+    }
 
     #[test]
     fn parses_a_full_chapters_doc() {

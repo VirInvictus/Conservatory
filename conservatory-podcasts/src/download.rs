@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use conservatory_core::db::{Episode, WorkerHandle};
+use conservatory_core::mover::managed_path;
 use reqwest::Client;
 use tokio::io::AsyncWriteExt;
 
@@ -54,7 +55,8 @@ pub async fn download_episode_with_progress(
 
     let filename = filename_for(url, episode.mime_type.as_deref(), episode.id);
     let rel = format!("{}/{}", episode.folder_path, filename);
-    let dst = root.join(&rel);
+    let dst = managed_path::resolve(root, Path::new(&rel))
+        .map_err(|e| FetchError::Download(e.to_string()))?;
     let dir = dst
         .parent()
         .ok_or_else(|| FetchError::Download("episode path has no parent".into()))?;
@@ -66,8 +68,7 @@ pub async fn download_episode_with_progress(
     if let Some(a) = auth {
         req = req.basic_auth(&a.user, Some(&a.password));
     }
-    // error_for_status turns a 401 (auth required) / 404 into an error before we
-    // touch the filesystem.
+    // A 401 or 404 fails before we create the partial download.
     tracing::debug!(target: "conservatory::net", url, episode = episode.id, "download: GET");
     let mut response = req.send().await?.error_for_status()?;
     // Content-Length is authoritative when present; feeds routinely carry a
@@ -76,14 +77,18 @@ pub async fn download_episode_with_progress(
 
     // Stream to a sibling temp file, fsync, then rename atomically (same dir).
     let tmp = part_path(&dst);
-    let mut file = tokio::fs::File::create(&tmp)
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .await
         .map_err(|e| FetchError::Download(format!("creating {}: {e}", tmp.display())))?;
+    let tmp = PartialDownload(tmp);
     let mut written: u64 = 0;
     while let Some(chunk) = response.chunk().await? {
         file.write_all(&chunk)
             .await
-            .map_err(|e| FetchError::Download(format!("writing {}: {e}", tmp.display())))?;
+            .map_err(|e| FetchError::Download(format!("writing {}: {e}", tmp.0.display())))?;
         written += chunk.len() as u64;
         if let Some(p) = &progress {
             p(written, expected);
@@ -91,9 +96,9 @@ pub async fn download_episode_with_progress(
     }
     file.sync_all()
         .await
-        .map_err(|e| FetchError::Download(format!("fsync {}: {e}", tmp.display())))?;
+        .map_err(|e| FetchError::Download(format!("fsync {}: {e}", tmp.0.display())))?;
     drop(file);
-    tokio::fs::rename(&tmp, &dst)
+    tokio::fs::rename(&tmp.0, &dst)
         .await
         .map_err(|e| FetchError::Download(format!("renaming into {}: {e}", dst.display())))?;
     tracing::debug!(target: "conservatory::io", dst = %dst.display(), bytes = written, "download: wrote episode");
@@ -112,6 +117,16 @@ pub async fn download_episode_with_progress(
 
     worker.set_episode_audio_path(episode.id, rel).await?;
     Ok(dst)
+}
+
+// Cleaning up on drop covers errors in the stream and cancellation while
+// awaiting a chunk. The file is no longer at this path after a successful rename.
+struct PartialDownload(PathBuf);
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A running download's completed fraction (16.5e): `None` when the total is

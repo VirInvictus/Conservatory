@@ -133,6 +133,40 @@ async fn prune_keeps_newest_and_deletes_oldest_downloads() {
 }
 
 #[tokio::test]
+async fn retention_keeps_the_row_for_an_unmanaged_path() {
+    let (dir, worker, pool) = fresh();
+    let root = dir.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    let outside = dir.path().join("other.mp3");
+    std::fs::write(&outside, b"fixture").unwrap();
+    let show_id = make_show(&worker, 1).await;
+    let episode_id = make_episode(&worker, &root, show_id, 1, false).await;
+    for path in [
+        outside.to_string_lossy().into_owned(),
+        "../other.mp3".into(),
+    ] {
+        worker
+            .set_episode_audio_path(episode_id, path.clone())
+            .await
+            .unwrap();
+        let prune = retention::RetentionPrune {
+            episode_id,
+            show_id,
+            show_title: "Show".into(),
+            episode_title: "Episode".into(),
+            audio_path: path.clone(),
+        };
+        assert_eq!(retention::apply(&worker, &root, &[prune]).await.unwrap(), 0);
+        let episode = get_episode(&pool.open().unwrap(), episode_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(episode.audio_path.as_deref(), Some(path.as_str()));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"fixture");
+    }
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
 async fn keep_count_zero_prunes_nothing() {
     let (dir, worker, pool) = fresh();
     let root = dir.path();

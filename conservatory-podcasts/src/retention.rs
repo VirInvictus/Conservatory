@@ -22,6 +22,8 @@ use conservatory_core::db::{
     Episode, ReadPool, WorkerHandle, get_show, list_episodes_for_show, list_shows,
 };
 
+use conservatory_core::mover::managed_path;
+
 use crate::error::Result;
 
 /// One downloaded episode slated for (or completed) pruning. Carries enough to
@@ -82,7 +84,13 @@ pub fn plan(pool: &ReadPool, show_id: Option<i64>) -> Result<Vec<RetentionPrune>
 pub async fn apply(worker: &WorkerHandle, root: &Path, prunes: &[RetentionPrune]) -> Result<usize> {
     let mut pruned = 0;
     for p in prunes {
-        let dst = root.join(&p.audio_path);
+        let dst = match managed_path::resolve(root, Path::new(&p.audio_path)) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%error, episode = p.episode_id, "retention: refusing unmanaged path");
+                continue;
+            }
+        };
         match tokio::fs::remove_file(&dst).await {
             Ok(()) => {
                 tracing::debug!(target: "conservatory::io", path = %dst.display(), episode = p.episode_id, "retention: delete");

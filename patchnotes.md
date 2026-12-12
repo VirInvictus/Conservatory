@@ -1,5 +1,15 @@
 # Patch Notes
 
+## v0.10.7: keep podcast downloads and chapters reliable (2026-12-11)
+
+- Podcast notes keep HTML entity text in valid Pango markup. The namespace
+  parser stops at malformed XML, and chapter URLs work in paired elements
+  with escaped query strings. Chapter fetches validate the HTTP status and
+  cap the response at 2 MiB. (#34)
+- Feeds with identical titles get distinct managed folders. Failed episode
+  downloads remove their partial output, and download and retention refuse
+  paths outside the library. (#35)
+
 ## v0.10.6: keep audiobook parts and sidecars together (2026-12-11)
 
 - Import an author folder with a single book and keep the book's sidecars and

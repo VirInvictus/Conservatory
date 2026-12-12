@@ -465,6 +465,8 @@ Split: **6a-iii-a** is OPML round-trip (network-free, no new deps); **6a-iii-b**
 
 *Usable artifact:* **Phase 6a (the headless podcast subsystem) is complete.** A private (Basic-auth) feed refreshes, and an episode downloads into the managed tree. What remains for podcasts is the GUI (Phase 6b).
 
+v0.10.7 (2026-12-11) added distinct folders for same-title feeds, bounded chapter fetches, and managed-path validation for downloads and retention.
+
 ### Phase 6b: Podcasts tab + triage
 
 Split so the window-root restructure is isolated from the podcast feature work: **6b-i** turns the single-view music window into the multi-view shell of spec §2.3 (the adaptive `AdwViewSwitcher` over an `AdwViewStack`, Music as the first page, an empty Podcasts page); **6b-ii** fills that page with Belfry's triage. The shell is where the second tab first exists, so it lands here rather than implicitly inside the triage work.

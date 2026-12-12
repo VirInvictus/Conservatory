@@ -13,6 +13,7 @@
 
 pub mod fsops;
 pub mod journal;
+pub mod managed_path;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

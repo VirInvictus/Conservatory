@@ -29,6 +29,105 @@ fn sidecar_source(dir: &std::path::Path) -> PathBuf {
     src
 }
 
+#[tokio::test]
+async fn an_author_folder_with_one_book_keeps_the_book_sidecars() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("library");
+    let author = dir.path().join("Author");
+    let source = author.join("Book");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::copy(multi_fixture().join("01.mp3"), source.join("01.mp3")).unwrap();
+    std::fs::write(
+        source.join("metadata.opf"),
+        "<package><metadata><dc:title>Sidecar Title</dc:title></metadata></package>",
+    )
+    .unwrap();
+    std::fs::write(source.join("cover.jpg"), b"cover fixture").unwrap();
+    let db = dir.path().join("library.db");
+    let worker = spawn_worker(db.clone()).unwrap();
+    let pool = ReadPool::new(db, 3).unwrap();
+
+    let reports = import_book_tree(
+        &worker,
+        &pool,
+        &author,
+        &BookImportOptions {
+            library_root: root.clone(),
+            mode: MoveMode::Move,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    let book = get_book(&pool.open().unwrap(), reports[0].book_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title, "Sidecar Title");
+    assert_eq!(
+        std::fs::read(root.join(book.cover_path.unwrap())).unwrap(),
+        b"cover fixture"
+    );
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_disc_book_keeps_both_files_across_import_and_reorganization() {
+    use conservatory_audiobooks::BookEdit;
+    use conservatory_audiobooks::reorg::{apply_book_edit, apply_book_reorg};
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("library");
+    let book_source = dir.path().join("Author/Book");
+    for (disc, fixture) in [("CD1", "01.mp3"), ("CD2", "02.mp3")] {
+        let folder = book_source.join(disc);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(multi_fixture().join(fixture), folder.join("01.mp3")).unwrap();
+    }
+    let db = dir.path().join("library.db");
+    let worker = spawn_worker(db.clone()).unwrap();
+    let pool = ReadPool::new(db, 3).unwrap();
+
+    let reports = import_book_tree(
+        &worker,
+        &pool,
+        &book_source,
+        &BookImportOptions {
+            library_root: root.clone(),
+            mode: MoveMode::Copy,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].conflicts.is_empty());
+    let book_id = reports[0].book_id.unwrap();
+    apply_book_edit(
+        &worker,
+        book_id,
+        &BookEdit {
+            title: Some("Renamed".into()),
+            ..BookEdit::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        apply_book_reorg(&worker, &pool, book_id, &root, MoveMode::Move)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let chapters = book_chapters(&pool.open().unwrap(), book_id).unwrap();
+    assert_eq!(chapters.len(), 2);
+    assert_ne!(chapters[0].file_path, chapters[1].file_path);
+    for (chapter, fixture) in chapters.iter().zip(["01.mp3", "02.mp3"]) {
+        assert_eq!(
+            std::fs::read(root.join(&chapter.file_path)).unwrap(),
+            std::fs::read(multi_fixture().join(fixture)).unwrap()
+        );
+    }
+    worker.shutdown_ack().await.unwrap();
+}
+
 /// The book-import twin of the music sidecar fix (roadmap 2026-09-13): a
 /// move-mode import used to duplicate the sidecar into the managed tree and
 /// leave the original behind in the otherwise-consumed source folder. Now the

@@ -33,6 +33,7 @@ pub struct ChapterDraft {
 /// Per-file metadata the resolver needs (read once via lofty).
 struct FileMeta {
     part_no: Option<u32>,
+    disc_no: Option<u32>,
     title: Option<String>,
     duration: Option<f64>,
 }
@@ -44,12 +45,14 @@ fn file_meta(path: &Path) -> FileMeta {
             let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
             FileMeta {
                 part_no: tag.and_then(|t| t.track()),
+                disc_no: tag.and_then(|t| t.disk()),
                 title: tag.and_then(|t| t.title().map(|c| c.to_string())),
                 duration: (duration > 0.0).then_some(duration),
             }
         }
         Err(_) => FileMeta {
             part_no: None,
+            disc_no: None,
             title: None,
             duration: None,
         },
@@ -104,12 +107,8 @@ fn chapters_from_raw(file: &Path, raw: &[RawChapter]) -> Vec<ChapterDraft> {
 fn resolve_multi(files: &[PathBuf], book_title: Option<&str>) -> Vec<ChapterDraft> {
     let mut entries: Vec<(PathBuf, FileMeta)> =
         files.iter().map(|f| (f.clone(), file_meta(f))).collect();
-    // A multi-part M4B carries `1/11 .. 11/11`, so a lexical filename sort
-    // ("Part 10" before "Part 2") is wrong; order by the part tag when present,
-    // falling back to the caller's filename order for ties / missing tags.
-    entries.sort_by(|a, b| match (a.1.part_no, b.1.part_no) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        _ => a.0.cmp(&b.0),
+    entries.sort_by(|(a_path, a), (b_path, b)| {
+        chapter_order(a_path, a).cmp(&chapter_order(b_path, b))
     });
     entries
         .into_iter()
@@ -122,6 +121,15 @@ fn resolve_multi(files: &[PathBuf], book_title: Option<&str>) -> Vec<ChapterDraf
             duration: meta.duration,
         })
         .collect()
+}
+
+fn chapter_order<'a>(path: &'a Path, meta: &FileMeta) -> (u32, u32, &'a Path) {
+    let disc = path
+        .parent()
+        .and_then(crate::disc_number)
+        .or(meta.disc_no)
+        .unwrap_or(1);
+    (disc, meta.part_no.unwrap_or(u32::MAX), path)
 }
 
 /// The per-file chapter title: the file's track title when it is meaningful
@@ -147,6 +155,46 @@ fn chapter_title(path: &Path, meta: &FileMeta, idx: usize, book_title: Option<&s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_part_tags_have_a_total_order_within_each_disc() {
+        let entries = [
+            ("CD2/01.mp3", Some(1)),
+            ("CD1/03.mp3", Some(3)),
+            ("CD1/02.mp3", None),
+            ("CD1/01b.mp3", Some(1)),
+            ("CD1/01a.mp3", Some(1)),
+        ];
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .map(|(path, part_no)| {
+                (
+                    Path::new(path),
+                    FileMeta {
+                        part_no,
+                        disc_no: None,
+                        title: None,
+                        duration: None,
+                    },
+                )
+            })
+            .collect();
+        entries.sort_by_key(|(path, meta)| chapter_order(path, meta));
+        let paths: Vec<_> = entries
+            .into_iter()
+            .map(|(path, _)| path.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "CD1/01a.mp3",
+                "CD1/01b.mp3",
+                "CD1/03.mp3",
+                "CD1/02.mp3",
+                "CD2/01.mp3"
+            ]
+        );
+    }
 
     #[test]
     fn raw_chapters_map_to_offsets_and_durations() {
@@ -178,6 +226,7 @@ mod tests {
         // A distinct track title wins.
         let m = FileMeta {
             part_no: Some(1),
+            disc_no: None,
             title: Some("Prologue".into()),
             duration: None,
         };
@@ -188,6 +237,7 @@ mod tests {
         // A title that just repeats the book title is dropped for "Part N".
         let m = FileMeta {
             part_no: Some(3),
+            disc_no: None,
             title: Some("The Graveyard Book".into()),
             duration: None,
         };

@@ -139,6 +139,27 @@ async fn seed_series_book(fx: &Fixture, n: usize) -> i64 {
 /// A title edit re-renders the leaf folder and moves every chapter file there;
 /// undo restores both the tree and the chapter rows.
 #[tokio::test]
+async fn the_plan_refuses_a_book_path_outside_the_library() {
+    let fx = fixture().await;
+    let id = fx
+        .worker
+        .insert_book(book_row("Book", "Audiobooks/Book", None, None))
+        .await
+        .unwrap();
+    for path in [
+        fx.root.join("absolute.jpg").to_string_lossy().into_owned(),
+        "../cover.jpg".into(),
+    ] {
+        fx.worker
+            .set_book_cover_path(id, Some(path), None)
+            .await
+            .unwrap();
+        assert!(plan_book_reorg(&fx.pool, id, &fx.root).is_err());
+    }
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
 async fn title_edit_reorganizes_and_undo_restores() {
     let fx = fixture().await;
     let book = seed_series_book(&fx, 3).await;

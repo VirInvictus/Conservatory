@@ -609,6 +609,8 @@ Split i/ii/iii like Phase 6a: **7a-i** the schema foundation (migration + models
 
 *Usable artifact:* point the CLI at a folder or an `.m4b` and get an organized, database-owned audiobook with ordered chapters, headless. **Phase 7a complete.**
 
+v0.10.6 (2026-12-11) fixed one-book author imports, ordered multi-disc imports, and checked reorganization paths.
+
 ### Phase 7b: Audiobooks tab (browse)
 
 Split like Phase 6b: **7b-i** the read-only browse surface (the cover shelf + detail pane + state derivation), **7b-ii** the filter bar + bucket sidebar, **7b-iii** bulk edit.

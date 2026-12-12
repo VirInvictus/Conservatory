@@ -62,47 +62,74 @@ fn parse_opf(content: &str) -> SidecarMeta {
     let mut meta = SidecarMeta::default();
     let mut reader = Reader::from_str(content);
 
-    // The element we are inside and the role/scheme captured from its open tag,
-    // so the following text event lands in the right field.
-    let mut current: Vec<u8> = Vec::new();
-    let mut role: Option<String> = None;
-    let mut scheme: Option<String> = None;
-    let mut text = String::new();
+    struct Element {
+        name: Vec<u8>,
+        role: Option<String>,
+        scheme: Option<String>,
+        depth: usize,
+        text: String,
+    }
+    let mut field: Option<Element> = None;
+    let mut depth = 0usize;
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                current = e.local_name().as_ref().to_vec();
-                role = attr(&e, b"role");
-                scheme = attr(&e, b"scheme");
-                text.clear();
-            }
-            Ok(Event::Empty(e)) => {
-                // `<meta name=.. content=../>` carries Calibre's series fields.
-                if e.local_name().as_ref() == b"meta" {
-                    apply_meta(&mut meta, &e);
+                depth += 1;
+                let name = e.local_name();
+                if field.is_none()
+                    && matches!(
+                        name.as_ref(),
+                        b"title"
+                            | b"subtitle"
+                            | b"creator"
+                            | b"description"
+                            | b"publisher"
+                            | b"language"
+                            | b"date"
+                            | b"identifier"
+                    )
+                {
+                    field = Some(Element {
+                        name: name.as_ref().to_vec(),
+                        role: attr(&e, b"role"),
+                        scheme: attr(&e, b"scheme"),
+                        depth,
+                        text: String::new(),
+                    });
                 }
             }
+            Ok(Event::Empty(e)) if field.is_none() && e.local_name().as_ref() == b"meta" => {
+                apply_meta(&mut meta, &e);
+            }
             Ok(Event::Text(e)) => {
-                if !current.is_empty()
-                    && let Ok(t) = e.unescape()
+                if let Some(field) = &mut field
+                    && let Ok(text) = e.unescape()
                 {
-                    text.push_str(&t);
+                    field.text.push_str(&text);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if let Some(field) = &mut field
+                    && let Ok(text) = reader.decoder().decode(e.as_ref())
+                {
+                    field.text.push_str(&text);
                 }
             }
             Ok(Event::End(_)) => {
-                apply_element(
-                    &mut meta,
-                    &current,
-                    text.trim(),
-                    role.as_deref(),
-                    scheme.as_deref(),
-                );
-                current.clear();
-                role = None;
-                scheme = None;
-                text.clear();
+                if field.as_ref().is_some_and(|el| el.depth == depth)
+                    && let Some(el) = field.take()
+                {
+                    apply_element(
+                        &mut meta,
+                        &el.name,
+                        el.text.trim(),
+                        el.role.as_deref(),
+                        el.scheme.as_deref(),
+                    );
+                }
+                depth = depth.saturating_sub(1);
             }
             Err(err) => {
                 tracing::warn!(?err, "opf parser: recoverable XML error; stopping");
@@ -181,6 +208,18 @@ fn parse_year(s: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_keeps_cdata_and_nested_text() {
+        let meta = parse_opf(
+            "<package><metadata><dc:description><![CDATA[First & second]]> <b>third</b> end.</dc:description><dc:title>Story</dc:title></metadata></package>",
+        );
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("First & second third end.")
+        );
+        assert_eq!(meta.title.as_deref(), Some("Story"));
+    }
 
     const OPF: &str = r#"<?xml version="1.0"?>
 <package xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">

@@ -24,7 +24,7 @@ use conservatory_core::db::{
     ReadPool, WorkerHandle, book_authors, book_chapters, get_book, series_for_book,
 };
 use conservatory_core::errors::Error as CoreError;
-use conservatory_core::mover::{self, Conflict, MoveKind, MoveMode, MoveOp};
+use conservatory_core::mover::{self, Conflict, MoveKind, MoveMode, MoveOp, managed_path};
 use conservatory_core::{BookFields, PathTemplate};
 
 use crate::edit::{BookEdit, SeriesEdit};
@@ -109,7 +109,7 @@ pub fn plan_book_reorg(pool: &ReadPool, book_id: i64, root: &Path) -> Result<Boo
     drop(conn);
 
     let (ops_all, new_folder) =
-        build_ops(&book, &authors, series.as_ref(), &chapters, root, book_id);
+        build_ops(&book, &authors, series.as_ref(), &chapters, root, book_id)?;
     let plan = mover::plan(ops_all);
     Ok(BookReorgPlan {
         ops: plan.ops,
@@ -140,7 +140,7 @@ pub async fn apply_book_reorg(
         (book, authors, series, chapters)
     };
 
-    let (ops, _new_folder) = build_ops(&book, &authors, series.as_ref(), &chapters, root, book_id);
+    let (ops, _new_folder) = build_ops(&book, &authors, series.as_ref(), &chapters, root, book_id)?;
     let plan = mover::plan(ops.clone());
     // Nothing to move only when the plan is genuinely empty (every op is an
     // in-place skip) *and* clean. A conflict also empties `plan.ops`, so it must
@@ -176,7 +176,7 @@ fn build_ops(
     chapters: &[BookChapter],
     root: &Path,
     book_id: i64,
-) -> (Vec<MoveOp>, String) {
+) -> Result<(Vec<MoveOp>, String)> {
     let folder_rel = render_folder(book, authors, series);
     let folder_str = folder_rel.to_string_lossy().into_owned();
 
@@ -195,8 +195,8 @@ fn build_ops(
             track_id: None,
             album_id: None,
             book_id: Some(book_id),
-            src: root.join(&ch.file_path),
-            dst: root.join(&new_rel),
+            src: managed_path::resolve(root, Path::new(&ch.file_path))?,
+            dst: managed_path::resolve(root, Path::new(&new_rel))?,
             db_old: Some(ch.file_path.clone()),
             db_new: Some(new_rel),
         });
@@ -208,7 +208,7 @@ fn build_ops(
     // no op (best-effort, the old follow_cover warn-and-continue stance);
     // `plan` would otherwise refuse the whole job on the absent source.
     if let Some(cover_rel) = &book.cover_path {
-        let src = root.join(cover_rel);
+        let src = managed_path::resolve(root, Path::new(cover_rel))?;
         if src.exists() {
             let name = Path::new(cover_rel)
                 .file_name()
@@ -220,13 +220,13 @@ fn build_ops(
                 album_id: None,
                 book_id: Some(book_id),
                 src,
-                dst: root.join(&new_rel),
+                dst: managed_path::resolve(root, Path::new(&new_rel))?,
                 db_old: Some(cover_rel.clone()),
                 db_new: Some(new_rel),
             });
         }
     }
-    (ops, folder_str)
+    Ok((ops, folder_str))
 }
 
 /// Render the book's managed folder from its current DB fields.

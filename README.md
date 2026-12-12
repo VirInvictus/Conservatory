@@ -6,7 +6,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust-blue" alt="Language: Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/GTK-4.14%2B-4a86cf" alt="GTK 4.14+">
-  <img src="https://img.shields.io/badge/status-v0.10.7%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.7, in development">
+  <img src="https://img.shields.io/badge/status-v0.10.8%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.8, in development">
 </p>
 
 ---
@@ -158,7 +158,7 @@ Five workspace crates, plus the shared `vir-search` and `vir-gtk` libraries cons
 
 ## Project status
 
-**v0.10.7. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
+**v0.10.8. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
 
 Shipped, by phase (the [roadmap](roadmap.md) carries the sub-phase detail, the [patchnotes](patchnotes.md) the per-release notes):
 
@@ -196,6 +196,7 @@ Not built yet: the 1.0 endgame. The real-library verification session has run (t
 - **0.10.5, fix queue replacement, ratings, and cover repaint:** Queue replacement preserves track order, ratings and cover repaint work in the track list, and playback validates source arguments.
 - **0.10.6, keep audiobook parts and sidecars together:** Audiobook imports preserve sidecars and disc order, and reorganization checks its managed paths.
 - **0.10.7, keep podcast downloads and chapters reliable:** Chapter fetches are bounded, feeds get distinct folders, and download and retention validate their paths.
+- **0.10.8, make CLI previews read-only and restore playback parity:** CLI previews leave the library intact, search expands saved Perspectives, and the player restores audiobook cursors.
 
 ## Documentation
 

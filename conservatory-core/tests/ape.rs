@@ -53,32 +53,9 @@ fn no_plan_when_no_ape() {
     assert!(plan_strip(&path).unwrap().is_none());
 }
 
-/// A real MP3 from the gitignored testdata, if present.
-fn fixture_mp3() -> Option<PathBuf> {
-    let albums = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()?
-        .join("testdata/albums");
-    for album in fs::read_dir(&albums).ok()? {
-        let album = album.ok()?.path();
-        if !album.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&album).ok()? {
-            let p = entry.ok()?.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("mp3") {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
 #[test]
 fn full_strip_then_undo_on_real_mp3() {
-    let Some(src) = fixture_mp3() else {
-        eprintln!("skipping: no testdata mp3 fixture present");
-        return;
-    };
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/sample.mp3");
     let dir = tempdir().unwrap();
     let path = dir.path().join("real.mp3");
 

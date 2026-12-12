@@ -138,6 +138,8 @@ v0.10.3 (2026-12-11) made import rows and the journal commit together, stopped r
 
 ---
 
+v0.10.8 (2026-12-11) made CLI previews read-only and added integration checks for the shipped commands.
+
 ## Phase 3: GTK browse
 
 A working library browser. The search crate (3a) is headless and could in principle ship before the GUI; it sits here because the browse surface is its first real consumer.

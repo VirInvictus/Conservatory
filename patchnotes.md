@@ -1,5 +1,16 @@
 # Patch Notes
 
+## v0.10.8: make CLI previews read-only and restore playback parity (2026-12-11)
+
+- CLI metadata previews render proposed paths without editing SQLite or
+  recovering interrupted moves. An organize apply recovers once before
+  planning. Search expands saved Perspectives. The unified CLI player handles
+  audiobook queue entries and saved cursors, and reads the stored audio
+  settings. (#38)
+- The workspace checks exercise the committed MP3 fixture through APE strip
+  and undo. The CLI integration tests run against a disposable library in
+  both the default and music-only builds. (#43)
+
 ## v0.10.7: keep podcast downloads and chapters reliable (2026-12-11)
 
 - Podcast notes keep HTML entity text in valid Pango markup. The namespace

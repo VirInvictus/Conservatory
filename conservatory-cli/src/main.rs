@@ -38,7 +38,9 @@ use conservatory_core::{
     rsgain_available, run_audit, scan_album_files, sync_album_cover, verify_files,
     write_atomic_plain, write_track_tags,
 };
-use vir_search::parse::{PerspectiveResolver, parse, parse_with_resolver};
+#[cfg(feature = "audiobooks")]
+use vir_search::parse::parse;
+use vir_search::parse::{PerspectiveResolver, parse_with_resolver};
 use vir_search::rank::{blend_relevance, collect_text_terms};
 
 /// Output format for the report-producing verbs (spec §9).
@@ -1097,7 +1099,7 @@ enum TagAction {
         /// Library root (required only when a path-affecting field changes).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Execute path-affecting moves (default previews them).
+        /// Write the edits and perform any moves. Defaults to a read-only preview.
         #[arg(long)]
         apply: bool,
     },
@@ -1117,7 +1119,7 @@ enum TagAction {
         /// Library root (required only when a path-affecting field changes).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Execute path-affecting moves (default previews them).
+        /// Write the edits and perform any moves. Defaults to a read-only preview.
         #[arg(long)]
         apply: bool,
     },
@@ -2955,20 +2957,12 @@ async fn run_organize(
     cancel_job: Option<i64>,
     format: Format,
 ) -> Result<()> {
-    let worker = spawn_worker(db.clone()).context("spawning worker")?;
+    let worker = if !jobs && (apply || undo.is_some() || cancel_job.is_some()) {
+        Some(spawn_worker(db.clone()).context("spawning worker")?)
+    } else {
+        None
+    };
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
-
-    // Roll a job a crash left in_progress forward before anything else (the
-    // same gate `run_import` applies; docs/mover.md's "the CLI gates every
-    // mutating verb behind recovery"). Without it, a killed `organize --apply`
-    // leaves the job stuck and no CLI surface ever drives it home. The
-    // journal-inspection surfaces below still run *without* the gate: they
-    // exist precisely for when recovery itself cannot succeed.
-    if !jobs && cancel_job.is_none() {
-        mover::recover(&worker, &pool)
-            .await
-            .context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
-    }
 
     if jobs {
         let summaries = {
@@ -3026,117 +3020,23 @@ async fn run_organize(
                 }
             }
         }
-        worker.shutdown_ack().await.context("shutdown ack")?;
         return Ok(());
     }
 
-    if let Some(job_id) = cancel_job {
-        mover::cancel(&worker, &pool, job_id)
-            .await
-            .with_context(|| format!("cancelling job {job_id}"))?;
-        match format {
-            Format::Json => println!("{{\"cancelled\":{job_id}}}"),
-            _ => println!(
-                "cancelled job {job_id} (marked failed; recovery will no longer retry it; \
-                 `organize --undo {job_id}` can still revert its applied operations)"
-            ),
-        }
-        worker.shutdown_ack().await.context("shutdown ack")?;
-        return Ok(());
-    }
-
-    if let Some(job_id) = undo {
-        mover::undo(&worker, &pool, job_id)
-            .await
-            .with_context(|| format!("undoing job {job_id}"))?;
-        // Covers are not journaled (Phase 5d, idempotent), so undo must resync
-        // them back like apply does; otherwise the reverted album folder loses
-        // its cover and cover_path goes stale.
-        let covers = resync_album_covers(&worker, &pool, &root)
-            .await
-            .context("resyncing covers")?;
-        match format {
-            Format::Json => println!("{{\"undid\":{job_id},\"covers\":{covers}}}"),
-            _ => println!(
-                "undid job {job_id}{}",
-                if covers > 0 {
-                    format!(" ({covers} cover(s) moved)")
-                } else {
-                    String::new()
-                }
-            ),
-        }
-        worker.shutdown_ack().await.context("shutdown ack")?;
-        return Ok(());
-    }
-
-    // Build the operations: src = current managed path, dst = re-rendered target
-    // (the shared core builder, so the render mapping lives in one place).
-    let mut ops = {
+    let Some(worker) = worker else {
         let conn = pool.open().context("opening pool connection")?;
-        organize_ops(
+        let jobs = journal::in_progress_jobs(&conn).context("checking interrupted jobs")?;
+        if !jobs.is_empty() {
+            eprintln!(
+                "warning: {} interrupted job(s); apply will recover them before planning",
+                jobs.len()
+            );
+        }
+        let ops = organize_ops(
             &track_render_rows(&conn).context("reading track render rows")?,
             &root,
             None,
-        )
-    };
-
-    if apply {
-        let recovered = mover::recover(&worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
-        if recovered > 0 {
-            println!("recovered {recovered} interrupted job(s)");
-            // Recovery rolled files and DB pointers forward, so the plan built
-            // above is stale: its ops now describe moves whose targets already
-            // exist, which apply would refuse as conflicts. Rebuild it from
-            // the post-recovery state. (Found by the 2026-09-11 functional
-            // pass: a crash drill left `organize --apply` exiting nonzero on
-            // an already-consistent library.)
-            ops = {
-                let conn = pool.open().context("opening pool connection")?;
-                organize_ops(
-                    &track_render_rows(&conn).context("reading track render rows")?,
-                    &root,
-                    None,
-                )
-            };
-        }
-        let mode = if copy { MoveMode::Copy } else { MoveMode::Move };
-        // Report what actually moves, not the size of the library: plan()
-        // splits the ops into real moves and already-in-place tracks, and
-        // apply journals only the real ones (found by the 2026-09-11
-        // functional pass: a no-op organize reported "N track(s) organized"
-        // for every track in the library).
-        let count = mover::plan(ops.clone()).ops.len();
-        let job_id = mover::apply(
-            &worker,
-            &pool,
-            MoveKind::Organize,
-            mode,
-            &root,
-            now_secs(),
-            ops,
-        )
-        .await
-        .context("applying move job")?;
-        // Covers follow their albums after the move (Phase 5d, idempotent).
-        let covers = resync_album_covers(&worker, &pool, &root)
-            .await
-            .context("resyncing covers")?;
-        match format {
-            Format::Json => {
-                println!("{{\"job_id\":{job_id},\"tracks\":{count},\"covers\":{covers}}}")
-            }
-            _ => println!(
-                "applied job {job_id}: {count} track(s) organized under {}{}",
-                root.display(),
-                if covers > 0 {
-                    format!(" ({covers} cover(s) moved)")
-                } else {
-                    String::new()
-                }
-            ),
-        }
-    } else {
+        );
         let preview = mover::plan(ops);
         match format {
             Format::Json => println!(
@@ -3166,6 +3066,100 @@ async fn run_organize(
                 println!("(dry-run; pass --apply to execute)");
             }
         }
+        return Ok(());
+    };
+
+    if let Some(job_id) = cancel_job {
+        mover::cancel(&worker, &pool, job_id)
+            .await
+            .with_context(|| format!("cancelling job {job_id}"))?;
+        match format {
+            Format::Json => println!("{{\"cancelled\":{job_id}}}"),
+            _ => println!(
+                "cancelled job {job_id} (marked failed; recovery will no longer retry it; \
+                 `organize --undo {job_id}` can still revert its applied operations)"
+            ),
+        }
+        worker.shutdown_ack().await.context("shutdown ack")?;
+        return Ok(());
+    }
+
+    let recovered = mover::recover(&worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
+    if recovered > 0 && undo.is_none() {
+        eprintln!("recovered {recovered} interrupted job(s)");
+    }
+
+    if let Some(job_id) = undo {
+        mover::undo(&worker, &pool, job_id)
+            .await
+            .with_context(|| format!("undoing job {job_id}"))?;
+        // Covers are not journaled (Phase 5d, idempotent), so undo must resync
+        // them back like apply does; otherwise the reverted album folder loses
+        // its cover and cover_path goes stale.
+        let covers = resync_album_covers(&worker, &pool, &root)
+            .await
+            .context("resyncing covers")?;
+        match format {
+            Format::Json => println!("{{\"undid\":{job_id},\"covers\":{covers}}}"),
+            _ => println!(
+                "undid job {job_id}{}",
+                if covers > 0 {
+                    format!(" ({covers} cover(s) moved)")
+                } else {
+                    String::new()
+                }
+            ),
+        }
+        worker.shutdown_ack().await.context("shutdown ack")?;
+        return Ok(());
+    }
+
+    // Build the operations: src = current managed path, dst = re-rendered target
+    // (the shared core builder, so the render mapping lives in one place).
+    let ops = {
+        let conn = pool.open().context("opening pool connection")?;
+        organize_ops(
+            &track_render_rows(&conn).context("reading track render rows")?,
+            &root,
+            None,
+        )
+    };
+
+    let mode = if copy { MoveMode::Copy } else { MoveMode::Move };
+    // Report what actually moves, not the size of the library: plan()
+    // splits the ops into real moves and already-in-place tracks, and
+    // apply journals only the real ones (found by the 2026-09-11
+    // functional pass: a no-op organize reported "N track(s) organized"
+    // for every track in the library).
+    let count = mover::plan(ops.clone()).ops.len();
+    let job_id = mover::apply(
+        &worker,
+        &pool,
+        MoveKind::Organize,
+        mode,
+        &root,
+        now_secs(),
+        ops,
+    )
+    .await
+    .context("applying move job")?;
+    // Covers follow their albums after the move (Phase 5d, idempotent).
+    let covers = resync_album_covers(&worker, &pool, &root)
+        .await
+        .context("resyncing covers")?;
+    match format {
+        Format::Json => {
+            println!("{{\"job_id\":{job_id},\"tracks\":{count},\"covers\":{covers}}}")
+        }
+        _ => println!(
+            "applied job {job_id}: {count} track(s) organized under {}{}",
+            root.display(),
+            if covers > 0 {
+                format!(" ({covers} cover(s) moved)")
+            } else {
+                String::new()
+            }
+        ),
     }
 
     worker.shutdown_ack().await.context("shutdown ack")?;
@@ -3302,14 +3296,14 @@ async fn run_tag_set(
         anyhow::bail!("a path-affecting field changed; pass --root <root> to move the files");
     }
 
-    let worker = spawn_worker(db.clone()).context("spawning worker")?;
-    let pool = ReadPool::new(db, 3).context("opening read pool")?;
-    mover::recover(&worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
+    let (worker, pool) = open_tag_edit(db, apply).await?;
 
     let ids = resolve_selector(&pool, &query)?;
     if ids.is_empty() {
         println!("no tracks match {query:?}");
-        worker.shutdown_ack().await.context("shutdown ack")?;
+        if let Some(worker) = worker {
+            worker.shutdown_ack().await.context("shutdown ack")?;
+        }
         return Ok(());
     }
     let (track_ids, albums) = matched_tracks_and_albums(&pool, &ids)?;
@@ -3317,6 +3311,28 @@ async fn run_tag_set(
     let track_edit = build_track_edit(&assignments);
     let album_edit = build_album_edit(&assignments);
     let genres = genres_assignment(&assignments);
+
+    let Some(worker) = worker else {
+        println!(
+            "would edit {} track(s) across {} album(s)",
+            track_ids.len(),
+            albums.len()
+        );
+        if any_path_affecting(&assignments)
+            && let Some(root) = root.as_deref()
+        {
+            preview_tag_moves(
+                &pool,
+                root,
+                &track_ids
+                    .iter()
+                    .map(|&id| (id, track_edit.clone()))
+                    .collect(),
+                &albums.iter().map(|&id| (id, album_edit.clone())).collect(),
+            )?;
+        }
+        return Ok(());
+    };
 
     if !track_edit.is_empty() {
         for &tid in &track_ids {
@@ -3352,7 +3368,7 @@ async fn run_tag_set(
         let root = root.ok_or_else(|| {
             anyhow::anyhow!("a path-affecting field changed; pass --root <root> to move files")
         })?;
-        scoped_organize(&worker, &pool, &root, &albums, apply).await?;
+        scoped_organize(&worker, &pool, &root, &albums).await?;
     }
 
     worker.shutdown_ack().await.context("shutdown ack")?;
@@ -3376,138 +3392,186 @@ async fn run_tag_replace(
         anyhow::bail!("a path-affecting field changed; pass --root <root> to move the files");
     }
 
-    let worker = spawn_worker(db.clone()).context("spawning worker")?;
-    let pool = ReadPool::new(db, 3).context("opening read pool")?;
-    mover::recover(&worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
-
+    let (worker, pool) = open_tag_edit(db, apply).await?;
     let ids = resolve_selector(&pool, &query)?;
     if ids.is_empty() {
         println!("no tracks match {query:?}");
-        worker.shutdown_ack().await.context("shutdown ack")?;
+        if let Some(worker) = worker {
+            worker.shutdown_ack().await.context("shutdown ack")?;
+        }
         return Ok(());
     }
     let rows = {
         let conn = pool.open().context("opening pool connection")?;
         track_render_rows(&conn).context("reading render rows")?
     };
-    let matched: Vec<_> = rows.iter().filter(|r| ids.contains(&r.track_id)).collect();
 
-    let mut edited = 0usize;
-    let mut albums: Vec<i64> = Vec::new();
-    match field {
-        Field::Title => {
-            for r in &matched {
-                let nv = replace_in(&r.title, &find, &replace);
-                if nv != r.title {
-                    worker
-                        .update_track(
-                            r.track_id,
-                            TrackEdit {
-                                title: Some(nv),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .context("updating track")?;
-                    edited += 1;
+    let mut track_edits = std::collections::BTreeMap::new();
+    let mut album_edits = std::collections::BTreeMap::new();
+    let replacement = |old: &str| {
+        let new = replace_in(old, &find, &replace);
+        (new != old).then_some(new)
+    };
+    for row in rows.iter().filter(|row| ids.contains(&row.track_id)) {
+        match field {
+            Field::Title => {
+                if let Some(title) = replacement(&row.title) {
+                    track_edits.insert(
+                        row.track_id,
+                        TrackEdit {
+                            title: Some(title),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
-        }
-        Field::Artist => {
-            for r in &matched {
-                if let Some(cur) = &r.track_artist {
-                    let nv = replace_in(cur, &find, &replace);
-                    if &nv != cur {
-                        worker
-                            .update_track(
-                                r.track_id,
-                                TrackEdit {
-                                    artist: Some(nv),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .context("updating track")?;
-                        edited += 1;
-                    }
+            Field::Artist => {
+                if let Some(artist) = row.track_artist.as_deref().and_then(replacement) {
+                    track_edits.insert(
+                        row.track_id,
+                        TrackEdit {
+                            artist: Some(artist),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
-        }
-        Field::Album => {
-            let mut seen = std::collections::HashSet::new();
-            for r in &matched {
-                let Some(aid) = r.album_id else { continue };
-                if !seen.insert(aid) {
-                    continue;
-                }
-                if let Some(cur) = &r.album {
-                    let nv = replace_in(cur, &find, &replace);
-                    if &nv != cur {
-                        worker
-                            .update_album(
-                                aid,
-                                AlbumEdit {
-                                    title: Some(nv),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .context("updating album")?;
-                        edited += 1;
-                        albums.push(aid);
-                    }
+            Field::Album => {
+                if let (Some(id), Some(title)) =
+                    (row.album_id, row.album.as_deref().and_then(replacement))
+                {
+                    album_edits.insert(
+                        id,
+                        AlbumEdit {
+                            title: Some(title),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
-        }
-        Field::ShelfGenre => {
-            let mut seen = std::collections::HashSet::new();
-            for r in &matched {
-                let Some(aid) = r.album_id else { continue };
-                if !seen.insert(aid) {
-                    continue;
-                }
-                if let Some(cur) = &r.shelf_genre {
-                    let nv = replace_in(cur, &find, &replace);
-                    if &nv != cur {
-                        worker
-                            .update_album(
-                                aid,
-                                AlbumEdit {
-                                    shelf_genre: Some(Some(nv)),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .context("updating album")?;
-                        edited += 1;
-                        albums.push(aid);
-                    }
+            Field::ShelfGenre => {
+                if let (Some(id), Some(genre)) = (
+                    row.album_id,
+                    row.shelf_genre.as_deref().and_then(replacement),
+                ) {
+                    album_edits.insert(
+                        id,
+                        AlbumEdit {
+                            shelf_genre: Some(Some(genre)),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
+            _ => anyhow::bail!("search-and-replace supports title | artist | album | shelfgenre"),
         }
-        _ => anyhow::bail!("search-and-replace supports title | artist | album | shelfgenre"),
+    }
+    let edited = track_edits.len() + album_edits.len();
+    let Some(worker) = worker else {
+        println!("would replace in {edited} item(s)");
+        if !album_edits.is_empty()
+            && let Some(root) = root.as_deref()
+        {
+            preview_tag_moves(&pool, root, &track_edits, &album_edits)?;
+        }
+        return Ok(());
+    };
+
+    for (id, edit) in track_edits {
+        worker
+            .update_track(id, edit)
+            .await
+            .context("updating track")?;
+    }
+    let albums: Vec<_> = album_edits.keys().copied().collect();
+    for (id, edit) in album_edits {
+        worker
+            .update_album(id, edit)
+            .await
+            .context("updating album")?;
     }
     println!("replaced in {edited} item(s)");
-
-    if field.is_path_affecting() && !albums.is_empty() {
-        let root = root.ok_or_else(|| {
-            anyhow::anyhow!("a path-affecting field changed; pass --root <root> to move files")
-        })?;
-        scoped_organize(&worker, &pool, &root, &albums, apply).await?;
+    if !albums.is_empty()
+        && let Some(root) = root.as_deref()
+    {
+        scoped_organize(&worker, &pool, root, &albums).await?;
     }
 
     worker.shutdown_ack().await.context("shutdown ack")?;
     Ok(())
 }
 
+async fn open_tag_edit(
+    db: PathBuf,
+    apply: bool,
+) -> Result<(Option<conservatory_core::db::WorkerHandle>, ReadPool)> {
+    let worker = apply
+        .then(|| spawn_worker(db.clone()))
+        .transpose()
+        .context("spawning worker")?;
+    let pool = ReadPool::new(db, 3).context("opening read pool")?;
+    if let Some(worker) = &worker {
+        mover::recover(worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
+    }
+    Ok((worker, pool))
+}
+
+/// Render the paths from proposed edits using the same builder as apply.
+fn preview_tag_moves(
+    pool: &ReadPool,
+    root: &Path,
+    track_edits: &std::collections::BTreeMap<i64, TrackEdit>,
+    album_edits: &std::collections::BTreeMap<i64, AlbumEdit>,
+) -> Result<()> {
+    let conn = pool.open().context("opening pool connection")?;
+    let mut rows = track_render_rows(&conn).context("reading render rows")?;
+    for row in &mut rows {
+        let Some(edit) = row.album_id.and_then(|id| album_edits.get(&id)) else {
+            continue;
+        };
+        if let Some(title) = &edit.title {
+            row.album = Some(title.clone());
+        }
+        if let Some(artist) = &edit.album_artist {
+            row.album_artist_sort = Some(conservatory_core::names::derive_sort_name(artist));
+        }
+        if let Some(year) = edit.year {
+            row.year = year;
+        }
+        if let Some(genre) = &edit.shelf_genre {
+            row.shelf_genre.clone_from(genre);
+        }
+        if let Some(title) = track_edits
+            .get(&row.track_id)
+            .and_then(|edit| edit.title.as_ref())
+        {
+            row.title.clone_from(title);
+        }
+    }
+    let albums: Vec<_> = album_edits.keys().copied().collect();
+    let preview = mover::plan(organize_ops(&rows, root, Some(&albums)));
+    println!(
+        "{} to move, {} already in place, {} conflict(s) (dry-run; pass --apply to move)",
+        preview.ops.len(),
+        preview.skipped,
+        preview.conflicts.len()
+    );
+    for op in &preview.ops {
+        println!("  {}  ->  {}", op.src.display(), op.dst.display());
+    }
+    for conflict in &preview.conflicts {
+        println!("  conflict: {conflict:?}");
+    }
+    Ok(())
+}
+
 /// Re-render the given albums' tracks and move files to match (the `organize`
-/// flow scoped to the albums a tag edit touched). Dry-run unless `apply`.
+/// flow scoped to the albums a tag edit touched).
 async fn scoped_organize(
     worker: &conservatory_core::db::WorkerHandle,
     pool: &ReadPool,
     root: &Path,
     albums: &[i64],
-    apply: bool,
 ) -> Result<()> {
     let ops = {
         let conn = pool.open().context("opening pool connection")?;
@@ -3518,43 +3582,30 @@ async fn scoped_organize(
         )
     };
 
-    if apply {
-        let count = ops.len();
-        let job_id = mover::apply(
-            worker,
-            pool,
-            MoveKind::Organize,
-            MoveMode::Move,
-            root,
-            now_secs(),
-            ops,
-        )
+    let count = ops.len();
+    let job_id = mover::apply(
+        worker,
+        pool,
+        MoveKind::Organize,
+        MoveMode::Move,
+        root,
+        now_secs(),
+        ops,
+    )
+    .await
+    .context("applying move job")?;
+    // Covers follow their albums after the move (Phase 5d, idempotent).
+    let covers = resync_album_covers(worker, pool, root)
         .await
-        .context("applying move job")?;
-        // Covers follow their albums after the move (Phase 5d, idempotent).
-        let covers = resync_album_covers(worker, pool, root)
-            .await
-            .context("resyncing covers")?;
-        println!(
-            "applied move job {job_id}: {count} file(s) re-shelved{}",
-            if covers > 0 {
-                format!(" ({covers} cover(s) moved)")
-            } else {
-                String::new()
-            }
-        );
-    } else {
-        let preview = mover::plan(ops);
-        println!(
-            "{} to move, {} already in place, {} conflict(s) (dry-run; pass --apply to move)",
-            preview.ops.len(),
-            preview.skipped,
-            preview.conflicts.len()
-        );
-        for op in &preview.ops {
-            println!("  {}  ->  {}", op.src.display(), op.dst.display());
+        .context("resyncing covers")?;
+    println!(
+        "applied move job {job_id}: {count} file(s) re-shelved{}",
+        if covers > 0 {
+            format!(" ({covers} cover(s) moved)")
+        } else {
+            String::new()
         }
-    }
+    );
     Ok(())
 }
 
@@ -4722,7 +4773,22 @@ fn resolve_queue_items(
                     segments: [].into(),
                 });
             }
-            MediaKind::Audiobook => continue, // Phase 7
+            MediaKind::Audiobook =>
+            {
+                #[cfg(feature = "audiobooks")]
+                if let Some(id) = row.book_id {
+                    let chapters = conservatory_core::db::book_chapters(&conn, id)
+                        .context("looking up book chapters")?;
+                    let saved = conservatory_core::db::get_book_playback(&conn, id)
+                        .context("looking up book playback")?;
+                    let profile = conservatory_core::resolve_book_profile(saved.as_ref());
+                    if let Some(item) =
+                        conservatory_core::player::build_book_item(id, &chapters, root, profile)
+                    {
+                        items.push(item);
+                    }
+                }
+            }
         }
     }
     Ok(items)
@@ -4793,11 +4859,14 @@ fn play(db: PathBuf, root: PathBuf, track_id: Option<i64>, sleep: Option<String>
 
     // Resolve the queue and decide where to start (resume the saved cursor only
     // when no explicit track was given).
-    let items = resolve_queue_items(&pool, &root, &PlaybackConfig::default())?;
-    let saved = {
+    let (audio, saved) = {
         let conn = pool.open().context("opening pool connection")?;
-        read_playback_state(&conn).context("reading playback state")?
+        (
+            conservatory_core::db::get_audio_state(&conn).context("reading audio settings")?,
+            read_playback_state(&conn).context("reading playback state")?,
+        )
     };
+    let items = resolve_queue_items(&pool, &root, &PlaybackConfig::from_audio_state(&audio))?;
 
     if items.is_empty() {
         println!("Queue is empty. Add tracks with `queue add <db> <id>...` or `play <db> <id>`.");
@@ -4815,7 +4884,7 @@ fn play(db: PathBuf, root: PathBuf, track_id: Option<i64>, sleep: Option<String>
                 let id = match s.kind {
                     MediaKind::Track => s.track_id,
                     MediaKind::Episode => s.episode_id,
-                    MediaKind::Audiobook => None,
+                    MediaKind::Audiobook => s.book_id,
                 };
                 id.map(|id| (s.kind, id, s.position))
             })
@@ -4839,10 +4908,13 @@ fn play(db: PathBuf, root: PathBuf, track_id: Option<i64>, sleep: Option<String>
         if let Ok(peq) = conservatory_core::db::list_peq_bands(&conn) {
             player.set_peq_bands(peq);
         }
-        if let Ok(audio) = conservatory_core::db::get_audio_state(&conn) {
-            player.set_dsp(audio.dsp);
-        }
     }
+    player.set_dsp(audio.dsp);
+    player.set_smart_speed_level(conservatory_core::player::SmartSpeedLevel::from_db(
+        &audio.smart_speed_level,
+    ));
+    player.set_output_backend(audio.output_backend);
+    player.set_resampler_quality(audio.resampler);
     println!("Playing {} item(s), starting at #{start}.", items.len());
     player.play_queue(items, start);
     if start_pos > 0.0 {
@@ -5566,7 +5638,8 @@ fn search(db: PathBuf, query: String, format: Format) -> Result<()> {
     let conn = pool.open().context("opening pool connection")?;
     let today = Utc::now().date_naive();
 
-    let parsed = parse(&query);
+    let resolver = DbPerspectiveResolver::load(&conn)?;
+    let parsed = parse_with_resolver::<SearchField, SearchState, SortKey, _>(&query, &resolver);
     for warning in &parsed.warnings {
         eprintln!("warning: {warning}");
     }

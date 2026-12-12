@@ -34,3 +34,7 @@ anyhow = { workspace = true }
 # surface under RUST_LOG (the headless diagnostics surface).
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }

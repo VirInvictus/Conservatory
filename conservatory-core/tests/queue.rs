@@ -55,6 +55,31 @@ async fn queue_positions_stay_contiguous() {
 }
 
 #[tokio::test]
+async fn replacing_the_queue_preserves_order_through_chunk_boundaries() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+    let worker = spawn_worker(db.clone()).unwrap();
+    fixtures::generate(&worker, FixtureScale::Medium)
+        .await
+        .unwrap();
+    let pool = ReadPool::new(db, 3).unwrap();
+    worker.enqueue_tracks(vec![1, 2, 3]).await.unwrap();
+
+    for ids in [
+        vec![6],
+        vec![7, 3],
+        vec![9, 8, 7],
+        (1..=450).rev().collect(),
+        vec![],
+    ] {
+        worker.replace_queue_with_tracks(ids.clone()).await.unwrap();
+        assert_eq!(queue_track_ids(&pool), ids);
+        assert_positions_contiguous(&pool);
+    }
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
 async fn is_queued_reflects_membership() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.db");

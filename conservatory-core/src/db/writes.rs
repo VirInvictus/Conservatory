@@ -1056,10 +1056,7 @@ pub(crate) fn replace_queue_with_tracks(conn: &mut Connection, track_ids: &[i64]
             }
             sql.push_str(&format!("({}, 'track', ?)", base + i));
         }
-        let mut stmt = tx.prepare(&sql)?;
-        for track_id in chunk {
-            stmt.execute(params![track_id])?;
-        }
+        tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
     }
     tx.commit()?;
     Ok(())

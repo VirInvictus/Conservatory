@@ -5,7 +5,7 @@
 //! from `MultiSelection` (Ctrl/Shift). Rating renders as accent-tinted stars.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::gio;
@@ -231,6 +231,10 @@ fn glyph_column() -> gtk::ColumnViewColumn {
 /// the library `root` and decoded once through the shared `CoverCache`. Falls
 /// back to the generic-audio icon when the album has no cover on disk. Lazy-bound
 /// like the other factory columns, so only visible rows decode.
+fn resolved_cover(root: Option<&Path>, relative: Option<&str>) -> Option<PathBuf> {
+    root.zip(relative).map(|(root, path)| root.join(path))
+}
+
 fn cover_column(root: Option<PathBuf>, cache: CoverCache) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
@@ -253,10 +257,7 @@ fn cover_column(root: Option<PathBuf>, cache: CoverCache) -> gtk::ColumnViewColu
         // cold facet: ~30 covers at 10-30 ms each, all inside one bind). The
         // repaint hook re-validates its cell, so a recycled image never
         // paints another row's cover.
-        let cover = root
-            .as_ref()
-            .zip(row.cover_path())
-            .map(|(r, cp)| r.join(cp));
+        let cover = resolved_cover(root.as_deref(), row.cover_path().as_deref());
         let tex = cover
             .as_ref()
             .and_then(|cp| cache.texture(cp, COVER_PX * 2));
@@ -267,6 +268,7 @@ fn cover_column(root: Option<PathBuf>, cache: CoverCache) -> gtk::ColumnViewColu
                 if let Some(cp) = cover {
                     let img_weak = img.downgrade();
                     let item_weak = item.downgrade();
+                    let root = root.clone();
                     let repaint = Rc::new(
                         move |path: &std::path::Path, tex: Option<gtk::gdk::Texture>| {
                             if let (Some(item), Some(img), Some(tex)) =
@@ -276,7 +278,8 @@ fn cover_column(root: Option<PathBuf>, cache: CoverCache) -> gtk::ColumnViewColu
                                     .item()
                                     .and_downcast::<TrackRow>()
                                     .and_then(|r| r.cover_path())
-                                    .is_some_and(|cur| cur.as_str() == path.to_string_lossy());
+                                    .and_then(|cur| resolved_cover(root.as_deref(), Some(&cur)))
+                                    .is_some_and(|cur| cur == path);
                                 if still_shown {
                                     img.set_paintable(Some(&tex));
                                 }
@@ -314,6 +317,28 @@ fn rating_from_drag(x: f64, width: f64) -> u8 {
     (idx + 1).clamp(1, MAX_STARS) as u8
 }
 
+struct Sweep {
+    start_x: f64,
+    start_star: u8,
+    swept: bool,
+    original: u8,
+    track: TrackRow,
+}
+
+impl Sweep {
+    fn cancel(self, displayed: &TrackRow) -> Option<u8> {
+        (self.track == *displayed).then(|| displayed.rating())
+    }
+}
+
+fn rating_on_release(x: f64, width: f64, original: u8, swept: bool) -> u8 {
+    if swept {
+        rating_from_drag(x, width)
+    } else {
+        rating_from_click(x, width, i32::from(original))
+    }
+}
+
 /// Fill the star `Box` to `rating` (the shared paint for bind and the live
 /// click-to-rate / notify repaint).
 fn paint_stars(row: &gtk::Box, rating: i32) {
@@ -335,10 +360,8 @@ fn paint_stars(row: &gtk::Box, rating: i32) {
 /// rating. Symbolic icons come from the icon theme (font-independent). Clicking
 /// a star sets the rating (Phase 16b), and a press-sweep across the stars sets
 /// the value live as the pointer crosses each one (the 0.5.0 drag-sweep). The
-/// press previews through the row's `rating` property (paint-only: the property
-/// notifies the bound row, the brief and the sorter stay untouched, and the DB
-/// write happens once on release through `on_rate`); a plain click keeps the
-/// Apple toggle (clicking the current top star clears to 0).
+/// press previews on the cell, while the row rating stays at its saved value
+/// until release. Clicking an already rated star clears it.
 fn rating_column(on_rate: RowRateFn) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
@@ -354,11 +377,6 @@ fn rating_column(on_rate: RowRateFn) -> gtk::ColumnViewColumn {
         // left the starting star (a click and a sweep that returns are not the
         // same gesture), and the claimed-sequence guarantee that the gesture
         // does not also select / activate / rubber-band the row.
-        struct Sweep {
-            start_x: f64,
-            start_star: u8,
-            swept: bool,
-        }
         let gesture = gtk::GestureDrag::new();
         gesture.set_button(gtk::gdk::BUTTON_PRIMARY);
         let on_rate = on_rate.clone();
@@ -381,15 +399,15 @@ fn rating_column(on_rate: RowRateFn) -> gtk::ColumnViewColumn {
                 start_x: x,
                 start_star,
                 swept: false,
+                original: track.rating(),
+                track,
             });
             // Claim the sequence so the press is not also activated (double-click
             // play) or turned into a row drag; rating a row is a distinct interaction.
             g.set_state(gtk::EventSequenceState::Claimed);
             // Live preview of the star under the pointer (the Apple clear on a
             // plain click is decided at release, so it does not preview here).
-            if start_star != track.rating() {
-                track.set_rating(start_star);
-            }
+            paint_stars(&row, i32::from(start_star));
         });
         let update_item = item_weak.clone();
         let update_row = row_weak.clone();
@@ -402,17 +420,15 @@ fn rating_column(on_rate: RowRateFn) -> gtk::ColumnViewColumn {
             let (Some(item), Some(row)) = (update_item.upgrade(), update_row.upgrade()) else {
                 return;
             };
-            let Some(track) = item.item().and_downcast::<TrackRow>() else {
+            if item.item().and_downcast::<TrackRow>().as_ref() != Some(&sweep.track) {
                 return;
-            };
+            }
             let x = sweep.start_x + dx;
             let v = rating_from_drag(x, f64::from(row.width()));
             if v != sweep.start_star {
                 sweep.swept = true;
             }
-            if v != track.rating() {
-                track.set_rating(v);
-            }
+            paint_stars(&row, i32::from(v));
         });
         let end_item = item_weak.clone();
         let end_row = row_weak.clone();
@@ -424,21 +440,33 @@ fn rating_column(on_rate: RowRateFn) -> gtk::ColumnViewColumn {
             let (Some(item), Some(row)) = (end_item.upgrade(), end_row.upgrade()) else {
                 return;
             };
-            let Some(track) = item.item().and_downcast::<TrackRow>() else {
+            if item.item().and_downcast::<TrackRow>().as_ref() != Some(&sweep.track) {
                 return;
-            };
+            }
             let x = sweep.start_x + dx;
-            let end_star = rating_from_drag(x, f64::from(row.width()));
+            let width = f64::from(row.width());
+            let end_star = rating_from_drag(x, width);
             // One DB write per gesture, on release. A press that never left its
             // star is a click and keeps the Phase 16b semantics (the current top
             // star clears to 0, the Apple toggle); anything else commits the
             // swept value.
-            let commit = if !sweep.swept {
-                rating_from_click(x, f64::from(row.width()), i32::from(track.rating()))
-            } else {
-                end_star
-            };
+            let commit = rating_on_release(
+                x,
+                width,
+                sweep.original,
+                sweep.swept || end_star != sweep.start_star,
+            );
+            paint_stars(&row, i32::from(commit));
             on_rate(item.position(), commit);
+        });
+        gesture.connect_cancel(move |_, _| {
+            if let Some(sweep) = sweep_cell.borrow_mut().take()
+                && let (Some(item), Some(row)) = (item_weak.upgrade(), row_weak.upgrade())
+                && let Some(track) = item.item().and_downcast::<TrackRow>()
+                && let Some(rating) = sweep.cancel(&track)
+            {
+                paint_stars(&row, i32::from(rating));
+            }
         });
         row.add_controller(gesture);
     });
@@ -833,7 +861,47 @@ impl Leaf {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN_CATALOG, rating_from_click, rating_from_drag};
+    use super::{
+        COLUMN_CATALOG, rating_from_click, rating_from_drag, rating_on_release, resolved_cover,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn release_uses_the_original_rating_and_keeps_sweeps() {
+        assert_eq!(rating_on_release(70.0, 100.0, 0, false), 4);
+        assert_eq!(rating_on_release(70.0, 100.0, 4, false), 0);
+        assert_eq!(rating_on_release(70.0, 100.0, 4, true), 4);
+    }
+
+    #[test]
+    fn cancellation_recovers_the_saved_rating_for_the_same_row() {
+        let track = super::glib::Object::new::<super::TrackRow>();
+        track.set_rating(3);
+        let sweep = || super::Sweep {
+            start_x: 40.0,
+            start_star: 3,
+            swept: true,
+            original: track.rating(),
+            track: track.clone(),
+        };
+        assert_eq!(sweep().cancel(&track), Some(3));
+        let recycled = super::glib::Object::new::<super::TrackRow>();
+        assert_eq!(sweep().cancel(&recycled), None);
+    }
+
+    #[test]
+    fn cover_repaint_compares_managed_paths() {
+        let root = Path::new("/library");
+        let callback = root.join("Music/A/cover.jpg");
+        assert_eq!(
+            resolved_cover(Some(root), Some("Music/A/cover.jpg")).as_deref(),
+            Some(callback.as_path())
+        );
+        assert_ne!(
+            resolved_cover(Some(root), Some("Music/B/cover.jpg")).as_deref(),
+            Some(callback.as_path())
+        );
+    }
 
     #[test]
     fn catalog_has_unique_ids_and_covers_the_defaults() {

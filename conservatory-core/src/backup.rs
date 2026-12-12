@@ -7,25 +7,25 @@
 //! runs on the writer's own connection inside the blocking task (the same
 //! discipline as every other write), takes a consistent copy including
 //! committed WAL content, and never touches the live file. `restore` is the
-//! documented replace path: the live database's write-ahead log is
-//! checkpointed first (SQLite's own crash-safe path, folding WAL-resident
-//! commits into the main file), then the backup is copied into place through
-//! a same-directory temp file (fsync, atomic rename; the mover's
-//! `write_atomic` discipline), and the emptied sidecars are swept after the
-//! rename. Every intermediate state is safe: a crash before the rename loses
+//! documented replace path: stage and validate a same-directory copy of the
+//! backup, checkpoint the live database's write-ahead log, and atomically
+//! install the synced snapshot. The emptied sidecars are swept after the rename. Every intermediate state is safe: a crash before the rename loses
 //! nothing, and a crash after it leaves only an inert empty `-wal` beside the
 //! restored file, which the next open re-initializes instead of replaying.
 //! The caller reopens the database afterwards (`spawn_worker` runs the
 //! migrations), which also proves the restored file opens cleanly.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::db::WorkerHandle;
 use crate::errors::{Error, Result};
+
+static NEXT_RESTORE: AtomicU64 = AtomicU64::new(0);
 
 /// The 16-byte header every SQLite 3 database starts with.
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -47,45 +47,88 @@ pub async fn backup(worker: &WorkerHandle, out: &Path) -> Result<()> {
 /// may be open against `db` (the CLI restores before spawning one), and the
 /// caller should reopen afterwards so migrations run on the restored file.
 pub fn restore(db: &Path, backup_file: &Path) -> Result<()> {
+    restore_with_options(db, backup_file, false)
+}
+
+/// Like [`restore`], with explicit permission to replace a corrupt target.
+pub fn restore_with_options(db: &Path, backup_file: &Path, force: bool) -> Result<()> {
     if db == backup_file {
         return Err(Error::Backup(
             "restore source and target are the same file".into(),
         ));
     }
-    let mut header = [0u8; 16];
-    let mut f = File::open(backup_file)
+    let mut source = File::open(backup_file)
         .map_err(|e| Error::Backup(format!("cannot open backup {}: {e}", backup_file.display())))?;
-    f.read_exact(&mut header)
-        .map_err(|e| Error::Backup(format!("cannot read backup {}: {e}", backup_file.display())))?;
-    if header != *SQLITE_HEADER {
+    let source_metadata = source.metadata()?;
+    if !source_metadata.is_file() {
         return Err(Error::Backup(format!(
-            "{} is not a SQLite database",
+            "{} is not a file",
             backup_file.display()
         )));
     }
+    let target_exists = match fs::metadata(db) {
+        Ok(target) => {
+            if !target.is_file() {
+                return Err(Error::Backup(format!("{} is not a file", db.display())));
+            }
+            if db.canonicalize()? == backup_file.canonicalize()?
+                || same_file(&source_metadata, &target)
+            {
+                return Err(Error::Backup(
+                    "restore source and target are the same file".into(),
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
 
-    // The pre-commit-point durability step: fold WAL-resident commits into
-    // the live file before anything is touched. The sidecars used to be
-    // removed here, before the rename, and a crash in that window silently
-    // discarded non-checkpointed commits (routine under synchronous=NORMAL).
-    if db.exists() {
-        checkpoint_live_wal(db)?;
-    }
-
-    // Copy through a same-directory temp file first: the rename below is the
-    // commit point, so a failure anywhere before it leaves the live database
-    // untouched (with at most a stray temp file, removed on the error path).
-    let temp = restore_temp_path(db)?;
+    let (temp, mut staged) = create_restore_temp(db)?;
     let result = (|| -> Result<()> {
-        fs::copy(backup_file, &temp)?;
-        let f = File::open(&temp)?;
-        f.sync_all()?;
-        drop(f);
+        io::copy(&mut source, &mut staged)?;
+        staged.sync_all()?;
+        drop(staged);
+        validate_snapshot(&temp, backup_file)?;
+
+        if target_exists {
+            match checkpoint_live_wal(db) {
+                Err(Error::Sqlite(e))
+                    if matches!(
+                        e.sqlite_error_code(),
+                        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+                    ) =>
+                {
+                    if !force {
+                        return Err(Error::Backup(format!(
+                            "live database {} is corrupt: {e}; use --force to replace it",
+                            db.display()
+                        )));
+                    }
+                    // An uncheckpointed WAL alongside a corrupt main file may
+                    // still contain data. Preserve it for separate recovery.
+                    match fs::metadata(wal_path(db)) {
+                        Ok(wal) if wal.len() > 0 => return Err(Error::Backup(
+                            "the corrupt live database has a nonempty WAL; preserve it before restoring".into(),
+                        )),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(Error::Sqlite(e)) => {
+                    return Err(Error::Backup(format!(
+                        "cannot checkpoint {}: {e}",
+                        db.display()
+                    )));
+                }
+                other => other?,
+            }
+        }
+
+        // The snapshot has been validated and synced. The rename is the
+        // commit point, with only empty WAL sidecars left to clear.
         fs::rename(&temp, db)?;
-        // The stale `-wal` / `-shm` sidecars belong to the replaced database
-        // and are swept after the commit point: the checkpoint above emptied
-        // the WAL, so sidecars a crash leaves in this window are inert (an
-        // empty `-wal` beside a fresh file is re-initialized, never replayed).
         for sidecar in [wal_path(db), shm_path(db)] {
             let _ = fs::remove_file(&sidecar);
         }
@@ -97,20 +140,64 @@ pub fn restore(db: &Path, backup_file: &Path) -> Result<()> {
     result
 }
 
+fn validate_snapshot(temp: &Path, backup_file: &Path) -> Result<()> {
+    let invalid = |reason: &dyn std::fmt::Display| {
+        Error::Backup(format!(
+            "invalid backup {}: {reason}",
+            backup_file.display()
+        ))
+    };
+    let mut header = [0u8; SQLITE_HEADER.len()];
+    File::open(temp)?
+        .read_exact(&mut header)
+        .map_err(|e| invalid(&e))?;
+    if header != *SQLITE_HEADER {
+        return Err(invalid(&"not a SQLite database"));
+    }
+    let conn = Connection::open_with_flags(
+        temp,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| invalid(&e))?;
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check")
+        .map_err(|e| invalid(&e))?;
+    let mut rows = stmt.query([]).map_err(|e| invalid(&e))?;
+    let first = rows
+        .next()
+        .map_err(|e| invalid(&e))?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()
+        .map_err(|e| invalid(&e))?;
+    if first.as_deref() != Some("ok") || rows.next().map_err(|e| invalid(&e))?.is_some() {
+        return Err(invalid(&first.as_deref().unwrap_or("no integrity result")));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(source: &Metadata, target: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (source.dev(), source.ino()) == (target.dev(), target.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_source: &Metadata, _target: &Metadata) -> bool {
+    false
+}
+
 /// Checkpoint (and truncate) the live database's write-ahead log, so every
 /// committed transaction is durable in the main file before the rename.
 /// Refuses while another connection holds the database busy, rather than
 /// proceeding with commits still outside the main file.
 fn checkpoint_live_wal(db: &Path) -> Result<()> {
-    let conn = Connection::open(db).map_err(|e| {
-        Error::Backup(format!(
-            "cannot open {} for checkpointing: {e}",
-            db.display()
-        ))
-    })?;
-    let busy: i64 = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-        .map_err(|e| Error::Backup(format!("cannot checkpoint {}: {e}", db.display())))?;
+    // Probe the main file without giving SQLite permission to discard a
+    // sidecar while diagnosing a corrupt target.
+    let probe = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    probe.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))?;
+    drop(probe);
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy != 0 {
         return Err(Error::Backup(
             "the live database is busy; close other connections before restoring".into(),
@@ -126,13 +213,25 @@ pub(crate) fn vacuum_into(conn: &Connection, out: &str) -> Result<()> {
     Ok(())
 }
 
-fn restore_temp_path(db: &Path) -> Result<PathBuf> {
+fn create_restore_temp(db: &Path) -> Result<(PathBuf, File)> {
     let name = db
         .file_name()
         .ok_or_else(|| Error::Backup(format!("{} has no file name", db.display())))?;
-    let mut temp = name.to_os_string();
-    temp.push(".conservatory-restore");
-    Ok(db.with_file_name(temp))
+    loop {
+        let next = NEXT_RESTORE.fetch_add(1, Ordering::Relaxed);
+        let mut temp = name.to_os_string();
+        temp.push(format!(
+            ".{}.{}.conservatory-restore",
+            std::process::id(),
+            next
+        ));
+        let path = db.with_file_name(temp);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn wal_path(db: &Path) -> PathBuf {
@@ -153,6 +252,76 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn write_fixture_db(path: &Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('backup');")
+            .unwrap();
+    }
+
+    #[test]
+    fn sqlite_header_alone_does_not_make_a_backup_valid() {
+        let dir = tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("truncated.db");
+        let keeper = Connection::open(&live).unwrap();
+        keeper
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES ('live');",
+            )
+            .unwrap();
+        let live_before = fs::read(&live).unwrap();
+        let wal_before = fs::read(wal_path(&live)).unwrap();
+        fs::write(&source, [SQLITE_HEADER.as_slice(), &[0; 16]].concat()).unwrap();
+
+        assert!(restore_with_options(&live, &source, true).is_err());
+        assert_eq!(fs::read(&live).unwrap(), live_before);
+        assert_eq!(fs::read(wal_path(&live)).unwrap(), wal_before);
+    }
+
+    #[test]
+    fn only_force_recovers_a_corrupt_live_file() {
+        let dir = tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("backup.db");
+        fs::write(&live, b"damaged").unwrap();
+        write_fixture_db(&source);
+
+        let err = restore(&live, &source).unwrap_err();
+        assert!(err.to_string().contains("--force"), "got: {err}");
+        assert_eq!(fs::read(&live).unwrap(), b"damaged");
+        restore_with_options(&live, &source, true).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), fs::read(&source).unwrap());
+    }
+
+    #[test]
+    fn force_preserves_a_nonempty_wal_when_the_live_file_is_corrupt() {
+        let dir = tempdir().unwrap();
+        let live = dir.path().join("live.db");
+        let source = dir.path().join("backup.db");
+        fs::write(&live, b"damaged").unwrap();
+        fs::write(wal_path(&live), b"uncheckpointed data").unwrap();
+        write_fixture_db(&source);
+
+        assert!(restore_with_options(&live, &source, true).is_err());
+        assert_eq!(fs::read(&live).unwrap(), b"damaged");
+        assert_eq!(fs::read(wal_path(&live)).unwrap(), b"uncheckpointed data");
+    }
+
+    #[test]
+    fn same_file_spelling_and_hard_link_are_refused() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        write_fixture_db(&db);
+        let dot = dir.path().join("./library.db");
+        let hard = dir.path().join("hard.db");
+        fs::hard_link(&db, &hard).unwrap();
+        for alias in [dot, hard] {
+            let err = restore_with_options(&db, &alias, true).unwrap_err();
+            assert!(err.to_string().contains("same file"), "got: {err}");
+        }
+    }
 
     #[test]
     fn restore_refuses_a_same_path_pair() {
@@ -178,17 +347,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = dir.path().join("library.db");
         let backup_file = dir.path().join("backup.db");
-        std::fs::write(&backup_file, b"SQLite format 3\0restored-body").unwrap();
+        write_fixture_db(&backup_file);
         std::fs::write(wal_path(&db), b"stale wal").unwrap();
         std::fs::write(shm_path(&db), b"stale shm").unwrap();
 
         restore(&db, &backup_file).unwrap();
 
-        assert_eq!(fs::read(&db).unwrap(), b"SQLite format 3\0restored-body");
+        assert_eq!(fs::read(&db).unwrap(), fs::read(&backup_file).unwrap());
         assert!(!wal_path(&db).exists());
         assert!(!shm_path(&db).exists());
         assert!(
-            !dir.path().join("library.db.conservatory-restore").exists(),
+            !fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".conservatory-restore")),
             "no temp file left behind"
         );
     }
@@ -199,13 +372,13 @@ mod tests {
         let db = dir.path().join("library.db");
         std::fs::write(&db, b"live body").unwrap();
         let backup_file = dir.path().join("backup.db");
-        std::fs::write(&backup_file, b"SQLite format 3\0restored-body").unwrap();
+        write_fixture_db(&backup_file);
 
         // A live file that is not a database fails at the checkpoint step.
         assert!(restore(&db, &backup_file).is_err());
         assert_eq!(fs::read(&db).unwrap(), b"live body");
 
-        // A directory cannot be read as a backup: the header step fails.
+        // A directory cannot be read as a backup.
         let not_a_file = dir.path().join("dir.db");
         std::fs::create_dir(&not_a_file).unwrap();
         assert!(restore(&db, &not_a_file).is_err());
@@ -277,7 +450,7 @@ mod tests {
             )
             .unwrap();
 
-        let err = restore(&db, &backup_file).unwrap_err();
+        let err = restore_with_options(&db, &backup_file, true).unwrap_err();
         assert!(err.to_string().contains("busy"), "got: {err}");
         let v: String = reader
             .query_row("SELECT v FROM t", [], |r| r.get(0))

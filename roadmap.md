@@ -1609,6 +1609,7 @@ crash-recovery stale plan, see v0.4.5); the rest is recorded:
       snapshot, and the restored db.)*
 
 ### Final audit 2026-09-13 (THE FINAL AUDIT: NEW findings, one line each; full detail in audit-final/Conservatory/FINAL-REPORT.md)
+- [x] v0.10.4 (2026-12-11) validates the staged restore snapshot and requires `--force` to replace a corrupt live database.
 - [x] MED — backup.rs restore WAL ordering. Fixed 2026-09-15 as checkpoint-then-rename-then-sweep (the busy database refuses): the WAL is folded into the main file through SQLite's own crash-safe path before the commit point, so neither suggested ordering's window exists. Three regression tests pin the windows.
 - [x] MED — Move-preview vs apply. Filter approach 2026-09-15: run_scoped_move hands apply the plan's actionable set (apply's refusal stays as the backstop), and the flow moved off the GTK thread. Integration test pins plan-filter-apply end to end.
 - [x] MED — Import pre-commit integrity pair. 2026-09-15: the music pre-check is now the mover's own plan over the provisional ops (MissingSource included, sidecars covered), and the audiobook importer heals interrupted jobs before the pre-check instead of after the rows. Regression tests for the vanished-file path and the doomed-recovery refusal.

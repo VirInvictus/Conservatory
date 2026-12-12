@@ -87,8 +87,8 @@ pub fn parse(xml: &str) -> NamespaceData {
             }
             Ok(_) => {} // Decl, PI, Comment, DocType — ignored.
             Err(e) => {
-                tracing::warn!(?e, "namespace parser: recoverable XML error; skipping");
-                continue;
+                tracing::warn!(?e, "namespace parser: XML error; stopping");
+                break;
             }
         }
     }
@@ -142,6 +142,10 @@ fn handle_start(state: &mut ParseState, e: BytesStart<'_>) {
         ("itunes", "season") if state.in_item => Some(TextTarget::ItemSeason { podcast: false }),
         ("itunes", "episode") if state.in_item => Some(TextTarget::ItemEpisode { podcast: false }),
         ("itunes", "episodeType") if state.in_item => Some(TextTarget::ItemEpisodeType),
+        ("podcast", "chapters") => {
+            capture_chapters_url(state, &e);
+            None
+        }
         ("podcast", other) => {
             tracing::trace!(element = %other, "namespace parser: skipping unknown <podcast:>");
             None
@@ -153,18 +157,21 @@ fn handle_start(state: &mut ParseState, e: BytesStart<'_>) {
 fn handle_empty(state: &mut ParseState, e: BytesStart<'_>) {
     let (prefix_str, local_str) = element_name(&e);
 
-    if prefix_str == "podcast"
-        && local_str == "chapters"
-        && let Some(item) = state.current_item.as_mut()
+    if prefix_str == "podcast" && local_str == "chapters" {
+        capture_chapters_url(state, &e);
+    }
+}
+
+fn capture_chapters_url(state: &mut ParseState, element: &BytesStart<'_>) {
+    if let Some(item) = state.current_item.as_mut()
+        && let Some(attr) = element
+            .attributes()
+            .with_checks(false)
+            .flatten()
+            .find(|attr| attr.key.as_ref() == b"url")
+        && let Ok(url) = attr.unescape_value()
     {
-        for attr in e.attributes().with_checks(false).flatten() {
-            if attr.key.as_ref() == b"url" {
-                // URLs in chapter elements don't typically contain XML
-                // entities; raw UTF-8 conversion is sufficient.
-                let url = String::from_utf8_lossy(attr.value.as_ref()).into_owned();
-                item.chapters_url = Some(url);
-            }
-        }
+        item.chapters_url = Some(url.into_owned());
     }
 }
 
@@ -256,6 +263,26 @@ fn end_element_name(e: &BytesEnd<'_>) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_chapters_element_decodes_xml_entities() {
+        let data = parse(
+            r#"<rss><channel><item><podcast:chapters url="https://example.test/chapters?a=1&amp;b=2"></podcast:chapters></item></channel></rss>"#,
+        );
+        assert_eq!(
+            data.items[0].chapters_url.as_deref(),
+            Some("https://example.test/chapters?a=1&b=2")
+        );
+    }
+
+    #[test]
+    fn malformed_item_stops_parsing_after_the_complete_items() {
+        let data = parse(
+            "<rss><channel><item><guid>kept</guid></item><item></broken><item></item></channel></rss>",
+        );
+        assert_eq!(data.items.len(), 1);
+        assert_eq!(data.items[0].rss_guid.as_deref(), Some("kept"));
+    }
 
     const FEED: &str = r#"<?xml version="1.0"?>
     <rss xmlns:podcast="https://podcastindex.org/namespace/1.0"

@@ -1069,8 +1069,33 @@ pub(crate) fn replace_queue_with_tracks(conn: &mut Connection, track_ids: &[i64]
 /// Resolve a show by its `feed_url` (the subscription identity), creating it on
 /// first sight (`podcast add`). An existing subscription is left untouched and
 /// its id returned, so adding the same feed twice is idempotent.
-pub(crate) fn get_or_create_show(conn: &Connection, show: &Show) -> Result<i64> {
-    conn.execute(
+pub(crate) fn get_or_create_show(conn: &mut Connection, show: &Show) -> Result<i64> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing = tx
+        .query_row(
+            "SELECT id FROM shows WHERE feed_url = ?1",
+            params![show.feed_url],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+
+    let mut slug = show.slug.clone();
+    let mut folder_path = show.folder_path.clone();
+    let mut ordinal = 2;
+    while tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM shows WHERE slug = ?1 OR folder_path = ?2)",
+        params![slug, folder_path],
+        |r| r.get::<_, bool>(0),
+    )? {
+        slug = format!("{}-{ordinal}", show.slug);
+        folder_path = format!("{}-{ordinal}", show.folder_path);
+        ordinal += 1;
+    }
+
+    tx.execute(
         "INSERT INTO shows (
             slug, feed_url, title, author, description, homepage_url, cover_path,
             accent_rgb, apple_podcasts_id, last_fetched, last_modified, etag,
@@ -1079,10 +1104,9 @@ pub(crate) fn get_or_create_show(conn: &Connection, show: &Show) -> Result<i64> 
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19
-        )
-        ON CONFLICT(feed_url) DO NOTHING",
+        )",
         params![
-            show.slug,
+            slug,
             show.feed_url,
             show.title,
             show.author,
@@ -1100,14 +1124,11 @@ pub(crate) fn get_or_create_show(conn: &Connection, show: &Show) -> Result<i64> 
             show.auto_download,
             show.keep_count as i64,
             show.priority as i64,
-            show.folder_path,
+            folder_path,
         ],
     )?;
-    let id = conn.query_row(
-        "SELECT id FROM shows WHERE feed_url = ?1",
-        params![show.feed_url],
-        |r| r.get(0),
-    )?;
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
     Ok(id)
 }
 

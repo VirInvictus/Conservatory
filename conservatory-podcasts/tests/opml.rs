@@ -60,6 +60,41 @@ async fn import_creates_shows_tags_and_apple_id() {
 }
 
 #[tokio::test]
+async fn equal_titles_get_distinct_slugs_and_managed_folders() {
+    let (_dir, worker, pool) = fresh();
+    let opml = r#"<opml version="2.0"><body>
+        <outline type="rss" text="The Daily" xmlUrl="https://feeds.example/one.xml"/>
+        <outline type="rss" text="The Daily" xmlUrl="https://feeds.example/two.xml"/>
+    </body></opml>"#;
+    assert_eq!(
+        import_opml(&worker, &pool, opml.as_bytes())
+            .await
+            .unwrap()
+            .created,
+        2
+    );
+    assert_eq!(
+        import_opml(&worker, &pool, opml.as_bytes())
+            .await
+            .unwrap()
+            .created,
+        0
+    );
+    let mut shows = list_shows(&pool.open().unwrap()).unwrap();
+    shows.sort_by(|a, b| a.slug.cmp(&b.slug));
+    assert_eq!(shows.len(), 2);
+    assert_eq!(
+        (shows[0].slug.as_str(), shows[0].folder_path.as_str()),
+        ("the-daily", "Podcasts/the-daily")
+    );
+    assert_eq!(
+        (shows[1].slug.as_str(), shows[1].folder_path.as_str()),
+        ("the-daily-2", "Podcasts/the-daily-2")
+    );
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
 async fn import_is_idempotent_and_export_round_trips() {
     let (_dir, worker, pool) = fresh();
 

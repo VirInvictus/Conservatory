@@ -11,6 +11,8 @@ use tempfile::tempdir;
 use wiremock::matchers::{basic_auth, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use conservatory_podcasts::download::download_episode_with_progress;
+
 const AUDIO: &str = "ID3 fake-but-deterministic audio bytes";
 
 fn fresh() -> (tempfile::TempDir, WorkerHandle, ReadPool) {
@@ -70,6 +72,109 @@ async fn seed_episode(worker: &WorkerHandle, pool: &ReadPool, episode: Episode) 
     let id = worker.upsert_episode(episode).await.unwrap();
     let conn = pool.open().unwrap();
     get_episode(&conn, id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_truncated_audio_stream_removes_the_partial_file() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let (dir, worker, pool) = fresh();
+    let root = dir.path().join("library");
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let started = Arc::new(Notify::new());
+    let observed = started.clone();
+    let fixture = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\naudio")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), observed.notified())
+            .await
+            .unwrap();
+    });
+
+    let show_id = worker
+        .get_or_create_show(sample_show(&format!("{base}/feed"), None, None))
+        .await
+        .unwrap();
+    let episode = seed_episode(
+        &worker,
+        &pool,
+        sample_episode(show_id, &format!("{base}/ep.mp3")),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let result = download_episode_with_progress(
+        &client,
+        &worker,
+        &root,
+        &episode,
+        None,
+        Some(Arc::new(move |_, _| started.notify_one())),
+    )
+    .await;
+    fixture.await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_dir(root.join(&episode.folder_path))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(
+        get_episode(&pool.open().unwrap(), episode.id)
+            .unwrap()
+            .unwrap()
+            .audio_path
+            .is_none()
+    );
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn download_refuses_unmanaged_folders_before_contacting_the_server() {
+    let (dir, worker, _) = fresh();
+    let root = dir.path().join("library");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ep.mp3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for folder in [
+        dir.path().join("outside").to_string_lossy().into_owned(),
+        "../outside".into(),
+    ] {
+        let mut episode = sample_episode(1, &format!("{}/ep.mp3", server.uri()));
+        episode.folder_path = folder;
+        let err = download_episode(&client, &worker, &root, &episode, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a managed path"), "got: {err}");
+    }
+    assert!(!dir.path().join("outside").exists());
+    worker.shutdown_ack().await.unwrap();
 }
 
 #[tokio::test]

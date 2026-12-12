@@ -49,7 +49,7 @@ pub fn sanitize_notes(html: &str) -> String {
         .clean(&pre)
         .to_string();
 
-    collapse_blank_lines(stripped.trim())
+    collapse_blank_lines(stripped.trim()).replace("&nbsp;", "\u{a0}")
 }
 
 /// Convert stored notes to Pango markup for `Label::set_markup` (16.5f):
@@ -57,14 +57,15 @@ pub fn sanitize_notes(html: &str) -> String {
 /// pass through. A legacy plain-text row (pre-16.5f: raw `&` / `<` characters)
 /// is escaped whole instead, so `set_markup` never sees invalid markup. Pure.
 pub fn notes_to_markup(notes: &str) -> String {
-    if is_stored_markup(notes) {
+    let notes = notes.replace("&nbsp;", "\u{a0}");
+    if is_stored_markup(&notes) {
         notes
             .replace("<strong>", "<b>")
             .replace("</strong>", "</b>")
             .replace("<em>", "<i>")
             .replace("</em>", "</i>")
     } else {
-        escape_text(notes)
+        escape_text(&notes)
     }
 }
 
@@ -85,6 +86,9 @@ fn is_stored_markup(notes: &str) -> bool {
         "strong>",
         "/strong>",
     ];
+    if quick_xml::escape::unescape(notes).is_err() {
+        return false;
+    }
     let bytes = notes.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -151,6 +155,20 @@ fn collapse_blank_lines(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_entities_render_as_valid_xml_including_saved_notes() {
+        let stored = sanitize_notes("<p>Hello&nbsp;<strong>world</strong> &mdash; test</p>");
+        assert_eq!(
+            notes_to_markup(&stored),
+            "Hello\u{a0}<b>world</b> \u{2014} test"
+        );
+        assert_eq!(
+            notes_to_markup("one&nbsp;<b>two</b>"),
+            "one\u{a0}<b>two</b>"
+        );
+        assert_eq!(notes_to_markup("one &bogus;"), "one &amp;bogus;");
+    }
 
     #[test]
     fn strips_disallowed_tags_keeps_inline_subset() {

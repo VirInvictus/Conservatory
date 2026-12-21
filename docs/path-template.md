@@ -102,9 +102,9 @@ Rendered components are made filesystem-safe before they touch disk:
 
 Sanitization is a render concern, not a tag concern: the embedded tag keeps the true value (spec §5.5); only the on-disk name is sanitized.
 
-## Editing the template
+## Re-rendering the layout
 
-The template is user-editable (config `library.path_template`, spec §10). Changing it, or changing any field it renders (shelf genre, album artist, album, year), means the album's current location no longer matches its rendered location. `conservatory-cli organize` (and the GUI equivalent) re-renders the tree from the database and enqueues the resulting moves as a single job with a dry-run preview and undo (spec §5.4). The template engine only computes paths; it never moves files itself.
+Music imports and organize use the built-in template (spec §5.1). Changing a rendered field such as shelf genre, album artist, album or year can leave the existing location out of sync. `conservatory-cli organize` (and the GUI equivalent) re-renders the tree from the database and enqueues the resulting moves as a single job with a dry-run preview and undo (spec §5.4). The template engine only computes paths; it never moves files itself.
 
 ## Examples
 

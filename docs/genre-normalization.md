@@ -30,7 +30,7 @@ The output is a set of normalized, canonical genre names. The seed source for th
 1. **Manual override**, if the user has set one (never overwritten by re-import).
 2. else a **single album-level genre tag**, if the album carries one.
 3. else the **most common normalized genre** across the album's tracks; ties broken by the user's `genre_priority` list (`genre → rank`), then by first-seen.
-4. else the **`Unknown` bucket** (config `genre.default_unknown`, default `"Unknown"`).
+4. else the **`Unknown` bucket**.
 
 ## The tables (spec §4.1)
 

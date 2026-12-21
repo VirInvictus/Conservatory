@@ -19,10 +19,8 @@ use rusqlite::Connection;
 
 use crate::errors::Result;
 
-/// The bucket used when no genre can be derived. Note: the
-/// `genre.default_unknown` config key exists (Preferences edits it) but is
-/// currently write-only - `resolve_shelf_genre` always returns this constant
-/// and does not read the setting (tracked as a roadmap box).
+/// The bucket used when no genre can be derived. The config loader preserves
+/// older `genre.default_unknown` values for compatibility.
 pub const UNKNOWN: &str = "Unknown";
 
 /// The user-built normalization vocabulary: an alias map (`raw → canonical`) and

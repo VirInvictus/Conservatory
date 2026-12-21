@@ -1677,7 +1677,7 @@ before the 50k-library gate session so the gate is one command by then.
 - [ ] Show-in-Files context action (`gtk::FileLauncher`; the Calibre idiom).
 - [ ] PEQ band editor (gated on Brandon's audible re-check).
 - [ ] Podcast chapter sources beyond `podcast:chapters` JSON (podlove PSC, ID3-CHAP): the Belfry sources that were not ported; the spec's chapter claim was struck to match the code on 2026-09-15.
-- [ ] Wire the `genre.default_unknown` preference (currently write-only: the resolver hardcodes "Unknown"; found in the comment sweep).
+- [x] Hide the unused genre fallback and nine other unwired Preferences controls while preserving saved values (v0.10.11, 2026-12-21).
 - [ ] Episode `folder_path` freeze: refresh recomputes it from the current feed title while `audio_path` keeps the download-time folder, so a retitled episode orphans its file on re-download; freeze `folder_path` once `audio_path` is set.
 - [ ] scan.rs walker symlink-cycle guard (a directory loop recurses toward PATH_MAX; no cycle guard today).
 - [ ] Watched import folder: **DEPENDENCY FLAG** (the `notify` crate needs spec §11 sign-off before any build); the dep-free startup inbox rescan needs no sign-off and sequences first. Slot only.

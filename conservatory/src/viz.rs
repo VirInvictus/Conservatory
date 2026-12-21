@@ -3,17 +3,12 @@
 //! runs the core FFT analyzer, and publishes log-spaced band levels into a shared
 //! buffer the GTK widget reads on its frame clock.
 //!
-//! It targets **our own mpv output node** (`application.name = AUDIO_CLIENT_NAME`)
-//! rather than the device sink, so the bars react only to Conservatory's playback,
-//! not whatever else the machine is playing. WirePlumber fans the node's output
-//! out to both the speakers and this capture, so playback is untouched. Because a
-//! target-less capture would fall back to the **microphone**, the GTK side only
-//! runs this tap while Conservatory is actually playing (the node is then present),
-//! so the mic is never tapped.
+//! It targets Conservatory's own mpv output node. WirePlumber can link the
+//! tap alongside playback. A missing player node must never select another
+//! input, including a microphone.
 //!
-//! All PipeWire objects are `Rc`-based and thread-affine, so the entire capture
-//! lives inside the spawned thread; only the `Arc<Mutex<Vec<f32>>>` band buffer
-//! and a `pipewire::channel` terminate signal cross the boundary.
+//! PipeWire objects stay on the capture thread. GTK reads a band snapshot and
+//! signals shutdown without waiting for that thread.
 
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -30,21 +25,17 @@ use pw::spa::pod::Pod;
 /// chunky bars); the widget draws one bar per band.
 pub const N_BANDS: usize = 320;
 
-/// A running capture: the shared band buffer the widget polls, plus the handle to
-/// stop the capture thread. Dropping or calling [`SpectrumTap::stop`] tears the
-/// PipeWire stream down.
+/// A running capture. Dropping it requests shutdown and detaches the thread.
 pub struct SpectrumTap {
-    bands: Arc<Mutex<Vec<f32>>>,
+    bands: Arc<Mutex<[f32; N_BANDS]>>,
     terminate: pw::channel::Sender<()>,
-    handle: Option<JoinHandle<()>>,
+    handle: JoinHandle<()>,
 }
 
 impl SpectrumTap {
-    /// Start capturing the default sink monitor. Returns immediately; the capture
-    /// runs on a dedicated thread until [`stop`](Self::stop) (or drop).
-    pub fn start() -> Self {
-        let bands = Arc::new(Mutex::new(vec![0.0_f32; N_BANDS]));
-        let (tx, rx) = pw::channel::channel::<()>();
+    pub fn start() -> Option<Self> {
+        let bands = Arc::new(Mutex::new([0.0; N_BANDS]));
+        let (terminate, rx) = pw::channel::channel::<()>();
         let bands_thread = bands.clone();
         let handle = std::thread::Builder::new()
             .name("spectrum-capture".into())
@@ -53,38 +44,29 @@ impl SpectrumTap {
                     tracing::warn!("spectrum capture stopped: {e}");
                 }
             })
-            .ok();
-        Self {
+            .inspect_err(|err| tracing::warn!(%err, "could not start spectrum capture"))
+            .ok()?;
+        Some(Self {
             bands,
-            terminate: tx,
+            terminate,
             handle,
-        }
+        })
     }
 
-    /// The latest raw band levels (0..=1), cloned. Smoothing happens widget-side
-    /// at frame rate, so this is the un-smoothed snapshot.
-    pub fn bands(&self) -> Vec<f32> {
-        self.bands
-            .lock()
-            .map(|b| b.clone())
-            .unwrap_or_else(|_| vec![0.0; N_BANDS])
+    pub fn bands(&self) -> [f32; N_BANDS] {
+        self.bands.lock().map_or([0.0; N_BANDS], |bands| *bands)
     }
 
-    /// Signal the capture thread to quit and join it.
-    pub fn stop(mut self) {
-        let _ = self.terminate.send(());
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
     }
 }
 
 impl Drop for SpectrumTap {
     fn drop(&mut self) {
+        // The PipeWire loop closes the stream on its own thread. Dropping
+        // the JoinHandle detaches it so the GTK thread stays responsive.
         let _ = self.terminate.send(());
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -92,12 +74,12 @@ impl Drop for SpectrumTap {
 struct Capture {
     format: spa::param::audio::AudioInfoRaw,
     analyzer: Option<SpectrumAnalyzer>,
-    window: Vec<f32>,
-    bands: Arc<Mutex<Vec<f32>>>,
+    window: Box<[f32; FFT_SIZE]>,
+    bands: Arc<Mutex<[f32; N_BANDS]>>,
 }
 
 fn run_capture(
-    bands: Arc<Mutex<Vec<f32>>>,
+    bands: Arc<Mutex<[f32; N_BANDS]>>,
     rx: pw::channel::Receiver<()>,
 ) -> Result<(), pw::Error> {
     pw::init();
@@ -115,14 +97,16 @@ fn run_capture(
     // `audio-client-name`): WirePlumber links this capture to that node's output
     // ports (a fan-out tap; the speakers keep their link), so only Conservatory's
     // audio reaches the analyzer. No `STREAM_CAPTURE_SINK`, which would record the
-    // whole device. The caller only runs this while the node exists (playing), so
-    // the target is always present and the capture never falls back to the mic.
+    // whole device. A playback transition can remove the target at any time.
+    // Ask WirePlumber to wait for the defined node instead of falling back.
     let props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Music",
         // `PW_KEY_TARGET_OBJECT`; not exposed as a `pw::keys` const in this binding.
         "target.object" => AUDIO_CLIENT_NAME,
+        "node.dont-fallback" => "true",
+        "node.linger" => "true",
         *pw::keys::NODE_NAME => "Conservatory Visualizer",
     };
 
@@ -131,17 +115,19 @@ fn run_capture(
     let data = Capture {
         format: Default::default(),
         analyzer: None,
-        window: Vec::with_capacity(FFT_SIZE * 2),
+        window: Box::new([0.0; FFT_SIZE]),
         bands,
     };
 
     let _listener = stream
         .add_local_listener_with_user_data(data)
         .param_changed(|_, data, id, param| {
-            let Some(param) = param else { return };
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
             }
+            data.analyzer = None;
+            data.window.fill(0.0);
+            let Some(param) = param else { return };
             let Ok((media_type, media_subtype)) = pw::spa::param::format_utils::parse_format(param)
             else {
                 return;
@@ -164,39 +150,22 @@ fn run_capture(
             let Some(d0) = datas.first_mut() else {
                 return;
             };
-            let n_channels = data.format.channels().max(1) as usize;
+            let Some(analyzer) = data.analyzer.as_mut() else {
+                return;
+            };
+            let channels = data.format.channels() as usize;
+            let offset = d0.chunk().offset() as usize;
             let size = d0.chunk().size() as usize;
             let Some(bytes) = d0.data() else {
                 return;
             };
-            let n_floats = (size / 4).min(bytes.len() / 4);
-            let n_frames = n_floats / n_channels;
-
-            // Downmix interleaved f32 frames to mono and append to the rolling
-            // window, keeping only the most recent FFT_SIZE samples.
-            for f in 0..n_frames {
-                let mut acc = 0.0_f32;
-                for c in 0..n_channels {
-                    let idx = (f * n_channels + c) * 4;
-                    acc += f32::from_le_bytes([
-                        bytes[idx],
-                        bytes[idx + 1],
-                        bytes[idx + 2],
-                        bytes[idx + 3],
-                    ]);
-                }
-                data.window.push(acc / n_channels as f32);
+            if append_frames(&mut data.window[..], bytes, offset, size, channels) == 0 {
+                return;
             }
-            if data.window.len() > FFT_SIZE {
-                let drop = data.window.len() - FFT_SIZE;
-                data.window.drain(0..drop);
-            }
-
-            if let Some(analyzer) = data.analyzer.as_mut() {
-                let levels = analyzer.analyze(&data.window);
-                if let Ok(mut shared) = data.bands.lock() {
-                    shared.copy_from_slice(levels);
-                }
+            let levels = analyzer.analyze(&data.window[..]);
+            // Skip publishing a frame if GTK is taking a snapshot.
+            if let Ok(mut shared) = data.bands.try_lock() {
+                shared.copy_from_slice(levels);
             }
         })
         .register()?;
@@ -230,4 +199,73 @@ fn run_capture(
 
     mainloop.run();
     Ok(())
+}
+
+/// Downmix valid interleaved F32LE frames and keep the newest samples in
+/// chronological order. Both buffers are preallocated by the caller.
+fn append_frames(
+    window: &mut [f32],
+    bytes: &[u8],
+    offset: usize,
+    size: usize,
+    channels: usize,
+) -> usize {
+    let Some(frame_size) = channels.checked_mul(4) else {
+        return 0;
+    };
+    if frame_size == 0 || bytes.is_empty() {
+        return 0;
+    }
+    // SPA specifies the start modulo the buffer size. Only consume complete
+    // frames inside the mapped chunk.
+    let start = offset % bytes.len();
+    let end = start.saturating_add(size).min(bytes.len());
+    let frames = bytes[start..end].chunks_exact(frame_size);
+    let skip = frames.len().saturating_sub(window.len());
+    let count = frames.len() - skip;
+    window.copy_within(count.., 0);
+    let tail = window.len() - count;
+    for (sample, frame) in window[tail..].iter_mut().zip(frames.skip(skip)) {
+        let sum: f32 = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .sum();
+        *sample = sum / channels as f32;
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumes_the_chunk_at_its_offset_and_downmixes_whole_frames() {
+        let mut bytes: Vec<u8> = [99.0_f32, 99.0, 2.0, 4.0, 6.0, 8.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        bytes.extend([0xde, 0xad, 0xbe]);
+        let mut history = [10.0, 20.0, 30.0];
+        assert_eq!(append_frames(&mut history, &bytes, 8, 100, 2), 2);
+        assert_eq!(history, [30.0, 3.0, 7.0]);
+        assert_eq!(
+            append_frames(&mut history, &bytes, bytes.len() + 8, 8, 2),
+            1
+        );
+        assert_eq!(history, [3.0, 7.0, 3.0]);
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_window_keeps_the_last_frames() {
+        let bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut history = [0.0; 2];
+        assert_eq!(append_frames(&mut history, &bytes, 0, bytes.len(), 1), 2);
+        assert_eq!(history, [3.0, 4.0]);
+    }
 }

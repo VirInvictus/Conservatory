@@ -34,6 +34,7 @@ pub struct SpectrumAnalyzer {
     window: Vec<f32>,
     scratch_in: Vec<f32>,
     scratch_out: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     /// The half-open FFT-bin range `[lo, hi)` feeding each output band.
     band_bins: Vec<(usize, usize)>,
     bands: Vec<f32>,
@@ -47,6 +48,7 @@ impl SpectrumAnalyzer {
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let scratch_in = fft.make_input_vec();
         let scratch_out = fft.make_output_vec();
+        let fft_scratch = fft.make_scratch_vec();
         let window = hann_window(FFT_SIZE);
         let band_bins = log_band_bins(n_bands, sample_rate, scratch_out.len());
         Self {
@@ -54,6 +56,7 @@ impl SpectrumAnalyzer {
             window,
             scratch_in,
             scratch_out,
+            fft_scratch,
             band_bins,
             bands: vec![0.0; n_bands],
             sample_rate,
@@ -84,10 +87,14 @@ impl SpectrumAnalyzer {
             self.scratch_in[pad + i] = s * self.window[pad + i];
         }
 
-        // `process` only fails on a wrong-length buffer, which we control.
+        // `process_with_scratch` only fails on a wrong-length buffer, which we control.
         if self
             .fft
-            .process(&mut self.scratch_in, &mut self.scratch_out)
+            .process_with_scratch(
+                &mut self.scratch_in,
+                &mut self.scratch_out,
+                &mut self.fft_scratch,
+            )
             .is_err()
         {
             self.bands.iter_mut().for_each(|b| *b = 0.0);
@@ -135,6 +142,10 @@ impl SpectrumSmoother {
             *cur += (t - *cur) * rate;
         }
         &self.levels
+    }
+
+    pub fn reset(&mut self) {
+        self.levels.fill(0.0);
     }
 
     pub fn levels(&self) -> &[f32] {

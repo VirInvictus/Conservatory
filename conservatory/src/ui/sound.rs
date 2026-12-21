@@ -79,18 +79,50 @@ pub fn option_value<'a>(table: &[(&'a str, &'a str)], index: u32) -> &'a str {
     table.get(index as usize).map_or(table[0].1, |(_, v)| *v)
 }
 
-/// The name of the preset whose bands match `bands` (within a small epsilon), or
-/// `None` (a custom edit) when none does. Drives the preset picker's selection.
-/// Pure.
-pub fn match_preset(bands: &[f64; EQ_BAND_COUNT], presets: &[EqPreset]) -> Option<String> {
+pub fn preset_labels(presets: &[EqPreset]) -> Vec<&str> {
     presets
         .iter()
-        .find(|p| {
-            p.bands
-                .iter()
-                .zip(bands.iter())
-                .all(|(a, b)| (a - b).abs() < 0.05)
-        })
+        .map(|preset| preset.name.as_str())
+        .chain(std::iter::once(CUSTOM_LABEL))
+        .collect()
+}
+
+pub fn preset_index(presets: &[EqPreset], name: Option<&str>) -> u32 {
+    presets
+        .iter()
+        .position(|p| Some(p.name.as_str()) == name)
+        .unwrap_or(presets.len()) as u32
+}
+
+/// The trailing row is the Custom marker even when a named preset shares its label.
+pub fn selected_preset(picker: &gtk::DropDown) -> Option<gtk::glib::GString> {
+    let model = picker.model()?.downcast::<gtk::StringList>().ok()?;
+    let selected = picker.selected();
+    if selected < model.n_items().saturating_sub(1) {
+        model.string(selected)
+    } else {
+        None
+    }
+}
+
+pub fn replace_presets(picker: &gtk::DropDown, presets: &[EqPreset], selected: Option<&str>) {
+    picker.set_model(Some(&gtk::StringList::new(&preset_labels(presets))));
+    picker.set_selected(preset_index(presets, selected));
+}
+
+/// Match the current bands, preferring the selected name when several presets match.
+pub fn match_preset(
+    bands: &[f64; EQ_BAND_COUNT],
+    presets: &[EqPreset],
+    preferred: Option<&str>,
+) -> Option<String> {
+    let mut matching = presets
+        .iter()
+        .filter(|p| p.bands.iter().zip(bands).all(|(a, b)| (a - b).abs() < 0.05));
+    matching
+        .clone()
+        .find(|p| Some(p.name.as_str()) == preferred)
+        .or_else(|| matching.next())
         .map(|p| p.name.clone())
 }
 
@@ -112,13 +144,14 @@ mod tests {
             preset("Bass", [6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
         ];
         assert_eq!(
-            match_preset(&[0.0; EQ_BAND_COUNT], &presets).as_deref(),
+            match_preset(&[0.0; EQ_BAND_COUNT], &presets, None).as_deref(),
             Some("Flat")
         );
         assert_eq!(
             match_preset(
                 &[6.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                &presets
+                &presets,
+                None,
             )
             .as_deref(),
             Some("Bass")
@@ -130,7 +163,35 @@ mod tests {
         let presets = vec![preset("Flat", [0.0; EQ_BAND_COUNT])];
         let mut bands = [0.0; EQ_BAND_COUNT];
         bands[3] = 3.0;
-        assert_eq!(match_preset(&bands, &presets), None);
+        assert_eq!(match_preset(&bands, &presets, None), None);
+    }
+
+    #[test]
+    fn match_preset_keeps_the_saved_name_when_bands_are_shared() {
+        let bands = [0.0; EQ_BAND_COUNT];
+        let presets = [preset("Flat", bands), preset("My preset", bands)];
+        assert_eq!(
+            match_preset(&bands, &presets, Some("My preset")).as_deref(),
+            Some("My preset")
+        );
+        assert_eq!(
+            match_preset(&bands, &presets[..1], Some("My preset")).as_deref(),
+            Some("Flat")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn picker_replaces_added_and_deleted_presets() {
+        gtk::init().unwrap();
+        let bands = [0.0; EQ_BAND_COUNT];
+        let presets = [preset("Flat", bands), preset("Custom", bands)];
+        let picker = gtk::DropDown::from_strings(&preset_labels(&presets[..1]));
+        replace_presets(&picker, &presets, Some("Custom"));
+        assert_eq!(selected_preset(&picker).as_deref(), Some("Custom"));
+        replace_presets(&picker, &presets[..1], None);
+        assert_eq!(picker.model().unwrap().n_items(), 2);
+        assert_eq!(selected_preset(&picker), None);
     }
 
     #[test]

@@ -51,6 +51,12 @@ pub enum PlayerCommand {
     SkipChapter(i32),
     /// Seek to an absolute offset in seconds.
     Seek(f64),
+    /// SetPosition from MPRIS. Recheck the item on the engine thread.
+    SeekForItem {
+        kind: MediaKind,
+        id: i64,
+        position: f64,
+    },
     /// Set the output volume (0–100).
     SetVolume(i64),
     /// Move the queue entry at `from` to `to` (live reorder; the playing item
@@ -317,6 +323,12 @@ impl PlayerHandle {
 
     pub fn seek(&self, secs: f64) {
         let _ = self.tx.send(PlayerCommand::Seek(secs));
+    }
+
+    pub(crate) fn seek_for_item(&self, kind: MediaKind, id: i64, position: f64) {
+        let _ = self
+            .tx
+            .send(PlayerCommand::SeekForItem { kind, id, position });
     }
 
     pub fn set_volume(&self, volume: i64) {

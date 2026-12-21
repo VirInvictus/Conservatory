@@ -1,5 +1,12 @@
 # Patch Notes
 
+## v0.10.10: keep playback, queues, and scrobbles in sync (2026-12-21)
+
+- Resume a multi-file book paused and restart it at the beginning with Previous. Empty queues stop the player, appending or inserting after the end starts the new item, and Repeat All stops when every item fails. Eligible listens are saved when playback ends through queue commands or shutdown. (#30)
+- MPRIS distinguishes tracks, episodes, and books that share a database ID, and ignores an absolute seek for an item that has changed. (#32)
+- The active scrobble service drains its own ready rows. ListenBrainz rate limits and server errors report temporary failures during token validation. (#33)
+- Podcast and audiobook tabs queue only playable selections and immediately refresh the queue drawer. Private downloads use stored credentials, changing a book's playback settings preserves its progress, and tab menus detach when their views close. (#44)
+
 ## v0.10.9: make write-back and diagnostics reliable (2026-12-20)
 
 - Large embedded-tag write-back jobs load credits one track batch at a time, keeping SQLite queries within the bind limit. (#27)

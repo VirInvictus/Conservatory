@@ -5680,12 +5680,12 @@ impl ConservatoryWindow {
     /// Open the per-book playback settings for the currently-playing audiobook
     /// from the Now-bar affordance (16.5f, the `open_playing_show_settings`
     /// twin): speed / Smart Speed / Voice Boost, written through
-    /// `upsert_book_playback` preserving the resume position and finished
-    /// state, and applied to the playing book immediately via `set_spoken`.
+    /// the worker without changing the resume cursor. The playing book
+    /// also takes the settings immediately.
     #[cfg(feature = "audiobooks")]
     fn open_playing_book_settings(&self, anchor: &gtk::Button) {
         use crate::ui::audiobooks::{MAX_SPEED, MIN_SPEED};
-        use conservatory_core::db::{BookPlayback, get_book, get_book_playback};
+        use conservatory_core::db::{get_book, get_book_playback};
 
         let imp = self.imp();
         let (Some(player), Some(pool)) = (imp.player.get(), imp.pool.get()) else {
@@ -5740,21 +5740,21 @@ impl ConservatoryWindow {
             let (Some(rt), Some(worker)) = (imp.runtime.get(), imp.worker.get()) else {
                 return;
             };
-            // Only the override columns change; position / finished /
-            // last_played are preserved from the stored row.
-            let playback = BookPlayback {
+            let result = rt.block_on(worker.set_book_playback_overrides(
                 book_id,
-                position: cur.as_ref().map(|p| p.position).unwrap_or(0.0),
-                finished: cur.as_ref().map(|p| p.finished).unwrap_or(false),
-                last_played: cur.as_ref().and_then(|p| p.last_played),
-                speed: Some(speed.value()),
-                smart_speed: Some(smart.is_active()),
-                voice_boost: Some(voice.is_active()),
-            };
-            log_worker_err(rt.block_on(worker.upsert_book_playback(playback)));
-            // Heard immediately on the playing book, not only from the next.
+                Some(speed.value()),
+                Some(smart.is_active()),
+                Some(voice.is_active()),
+            ));
+            if result.is_err() {
+                log_worker_err(result);
+                return;
+            }
             if let Some(player) = imp.player.get() {
-                player.set_spoken(speed.value(), smart.is_active(), voice.is_active());
+                let snap = player.snapshot();
+                if snap.kind == Some(MediaKind::Audiobook) && snap.track_id == Some(book_id) {
+                    player.set_spoken(speed.value(), smart.is_active(), voice.is_active());
+                }
             }
         });
         dialog.present(Some(anchor));

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{connection, interface, proxy};
 
-use crate::db::{ReadPool, track_metadata};
+use crate::db::{MediaKind, ReadPool, track_metadata};
 use crate::errors::Result;
 use crate::player::{PlayerHandle, PlayerSnapshot};
 
@@ -61,19 +61,38 @@ pub(crate) fn position_us(secs: f64) -> i64 {
     (secs.max(0.0) * 1_000_000.0) as i64
 }
 
+type TrackKey = (MediaKind, i64);
+
+fn track_key(snap: &PlayerSnapshot) -> Option<TrackKey> {
+    snap.kind.zip(snap.track_id)
+}
+
+fn track_path((kind, id): TrackKey) -> String {
+    let segment = if id < 0 {
+        format!("n{}", id.unsigned_abs())
+    } else {
+        id.to_string()
+    };
+    format!("/org/conservatory/{}/{segment}", kind.as_str())
+}
+
+fn position_track(snap: &PlayerSnapshot, requested_path: &str) -> Option<TrackKey> {
+    let key = track_key(snap)?;
+    (!snap.ended && track_path(key) == requested_path).then_some(key)
+}
+
 /// Build the MPRIS `Metadata` (`a{sv}`) from the current track id + resolved
 /// fields. `root` resolves the album cover path into the `mpris:artUrl` file URL.
 /// Empty (just a NoTrack id) when nothing is playing.
 fn build_metadata(
-    track_id: Option<i64>,
+    track: Option<TrackKey>,
     meta: Option<&crate::db::NowPlaying>,
     root: &std::path::Path,
 ) -> Metadata {
     let mut m: Metadata = HashMap::new();
-    let path = match track_id {
-        Some(id) => format!("/org/conservatory/track/{id}"),
-        None => "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string(),
-    };
+    let path = track
+        .map(track_path)
+        .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string());
     if let Ok(op) = ObjectPath::try_from(path)
         && let Ok(v) = Value::from(op).try_to_owned()
     {
@@ -204,8 +223,11 @@ impl Player {
         self.handle.seek(target.max(0.0));
     }
     /// `SetPosition(trackid, position)` is absolute, in microseconds.
-    async fn set_position(&self, _track: ObjectPath<'_>, position: i64) {
-        self.handle.seek((position as f64 / 1_000_000.0).max(0.0));
+    async fn set_position(&self, track: ObjectPath<'_>, position: i64) {
+        if let Some((kind, id)) = position_track(&self.handle.snapshot(), track.as_str()) {
+            self.handle
+                .seek_for_item(kind, id, (position as f64 / 1_000_000.0).max(0.0));
+        }
     }
 
     #[zbus(property)]
@@ -288,9 +310,9 @@ trait Login1Manager {
 /// album cover path into `mpris:artUrl`.
 pub async fn run(handle: PlayerHandle, pool: ReadPool, root: std::path::PathBuf) -> Result<()> {
     let snap = handle.snapshot();
-    let mut last_track = snap.track_id;
+    let mut last_track = track_key(&snap);
     let metadata = build_metadata(
-        snap.track_id,
+        last_track,
         current_meta(&pool, snap.kind, snap.track_id).as_ref(),
         &root,
     );
@@ -358,10 +380,11 @@ pub async fn run(handle: PlayerHandle, pool: ReadPool, root: std::path::PathBuf)
                 .can_go_previous_changed(iface_ref.signal_emitter())
                 .await;
         }
-        if snap.track_id != last_track {
-            last_track = snap.track_id;
+        let current_track = track_key(&snap);
+        if current_track != last_track {
+            last_track = current_track;
             iface.metadata = build_metadata(
-                snap.track_id,
+                current_track,
                 current_meta(&pool, snap.kind, snap.track_id).as_ref(),
                 &root,
             );
@@ -458,6 +481,30 @@ mod tests {
     }
 
     #[test]
+    fn metadata_and_set_position_distinguish_media_with_the_same_row_id() {
+        let mut snap = snap(Some(0), 1, false, false);
+        let mut previous = None;
+        for kind in [MediaKind::Track, MediaKind::Episode, MediaKind::Audiobook] {
+            snap.kind = Some(kind);
+            let key = track_key(&snap);
+            assert_ne!(key, previous);
+            let metadata = build_metadata(key, None, std::path::Path::new(""));
+            let path: &ObjectPath<'_> = (&metadata["mpris:trackid"]).try_into().unwrap();
+            assert_eq!(
+                path.as_str(),
+                format!("/org/conservatory/{}/1", kind.as_str())
+            );
+            assert_eq!(position_track(&snap, path.as_str()), key);
+            if let Some(previous) = previous {
+                assert_eq!(position_track(&snap, &track_path(previous)), None);
+            }
+            previous = key;
+        }
+        snap.ended = true;
+        assert_eq!(position_track(&snap, "/org/conservatory/audiobook/1"), None);
+    }
+
+    #[test]
     fn metadata_has_core_fields() {
         let np = crate::db::NowPlaying {
             title: "Roygbiv".into(),
@@ -467,7 +514,11 @@ mod tests {
             album_cover_path: Some("Electronic/Boards of Canada/Music (1998)/cover.jpg".into()),
             album_accent_rgb: None,
         };
-        let m = build_metadata(Some(7), Some(&np), std::path::Path::new("/lib"));
+        let m = build_metadata(
+            Some((MediaKind::Track, 7)),
+            Some(&np),
+            std::path::Path::new("/lib"),
+        );
         assert!(m.contains_key("mpris:trackid"));
         assert!(m.contains_key("xesam:title"));
         assert!(m.contains_key("xesam:artist"));
@@ -496,7 +547,11 @@ mod tests {
             album_cover_path: Some("A/cover.jpg".into()),
             album_accent_rgb: None,
         };
-        let m = build_metadata(Some(1), Some(&np), std::path::Path::new(""));
+        let m = build_metadata(
+            Some((MediaKind::Track, 1)),
+            Some(&np),
+            std::path::Path::new(""),
+        );
         assert!(!m.contains_key("mpris:artUrl"), "no root, no artUrl");
     }
 
@@ -510,7 +565,11 @@ mod tests {
             album_cover_path: None,
             album_accent_rgb: None,
         };
-        let m = build_metadata(Some(1), Some(&np), std::path::Path::new("/lib"));
+        let m = build_metadata(
+            Some((MediaKind::Track, 1)),
+            Some(&np),
+            std::path::Path::new("/lib"),
+        );
         assert!(!m.contains_key("mpris:artUrl"));
     }
 }

@@ -1583,15 +1583,24 @@ pub fn list_chapters(conn: &Connection, episode_id: i64) -> Result<Vec<Chapter>>
 /// first, capped at `limit`. The drain loop submits these and then deletes (on
 /// success) or bumps the attempt (on failure) through the writer.
 pub fn pending_scrobbles(conn: &Connection, now: i64, limit: i64) -> Result<Vec<PendingScrobble>> {
+    ready_scrobbles(conn, None, now, limit)
+}
+
+pub(crate) fn ready_scrobbles(
+    conn: &Connection,
+    service: Option<&str>,
+    now: i64,
+    limit: i64,
+) -> Result<Vec<PendingScrobble>> {
     let mut stmt = conn.prepare(
         "SELECT id, service, kind, listened_at, artist, track, album, track_number,
                 duration_secs, recording_mbid, attempts
          FROM scrobble_outbox
-         WHERE next_attempt_at <= ?1
+         WHERE next_attempt_at <= ?1 AND (?3 IS NULL OR service = ?3)
          ORDER BY id
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![now, limit], |r| {
+    let rows = stmt.query_map(params![now, limit, service], |r| {
         Ok(PendingScrobble {
             id: r.get("id")?,
             service: r.get("service")?,

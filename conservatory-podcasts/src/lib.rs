@@ -43,6 +43,7 @@ pub use chapters::{fetch_chapters, parse_chapters_json};
 pub use conservatory_core::secret::{BasicAuth, CredentialStore};
 pub use download::{
     ProgressFn, download_episode, download_episode_with_progress, download_fraction,
+    download_subscribed_episode,
 };
 pub use error::{FetchError, Result};
 pub use fetcher::{FetchResult, Fetcher};

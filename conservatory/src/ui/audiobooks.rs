@@ -150,6 +150,16 @@ pub fn build_audiobooks_view(
 
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
         popover.set_parent(&grid);
+        grid.connect_destroy({
+            let menu = popover.downgrade();
+            move |_| {
+                if let Some(menu) = menu.upgrade()
+                    && menu.parent().is_some()
+                {
+                    menu.unparent();
+                }
+            }
+        });
         popover.set_has_arrow(false);
         popover.set_halign(gtk::Align::Start);
         let _ = inner.menu.set(popover);
@@ -523,12 +533,15 @@ impl Inner {
             return;
         };
         let book_id = *book_id;
-        log_worker_err(
-            self.rt
-                .block_on(self.worker.replace_queue_with_books(vec![book_id])),
-        );
         let (items, _) = crate::playqueue::build_audiobook_queue(&self.pool, &[book_id], 0, root);
         if items.is_empty() {
+            return;
+        }
+        let result = self
+            .rt
+            .block_on(self.worker.replace_queue_with_books(vec![book_id]));
+        if result.is_err() {
+            log_worker_err(result);
             return;
         }
         let start = conservatory_core::player::plan_book(chapters)
@@ -539,6 +552,7 @@ impl Inner {
         if let Some(pos) = start {
             player.seek(pos);
         }
+        let _ = self.filter.activate_action("win.reload-queue", None);
     }
 
     /// Play the shelf from the activated cover (Phase 7c-iii): the activated book
@@ -554,15 +568,19 @@ impl Inner {
         if ids.is_empty() {
             return;
         }
-        log_worker_err(
-            self.rt
-                .block_on(self.worker.replace_queue_with_books(ids.clone())),
-        );
         let (items, start) =
             crate::playqueue::build_audiobook_queue(&self.pool, &ids, activated, root);
-        if !items.is_empty() {
-            player.play_queue(items, start);
+        if items.is_empty() {
+            return;
         }
+        let ids = items.iter().map(|item| item.track_id).collect();
+        let result = self.rt.block_on(self.worker.replace_queue_with_books(ids));
+        if result.is_err() {
+            log_worker_err(result);
+            return;
+        }
+        player.play_queue(items, start);
+        let _ = self.filter.activate_action("win.reload-queue", None);
     }
 
     /// Append the selected books to the queue tail (Ctrl+Enter, the podcast
@@ -575,12 +593,18 @@ impl Inner {
         if ids.is_empty() {
             return;
         }
-        log_worker_err(self.rt.block_on(self.worker.enqueue_books(ids.clone())));
-        // Build each selected book as a one-item queue, then append in order.
         let (items, _) = crate::playqueue::build_audiobook_queue(&self.pool, &ids, 0, root);
-        if !items.is_empty() {
-            player.append(items);
+        if items.is_empty() {
+            return;
         }
+        let ids = items.iter().map(|item| item.track_id).collect();
+        let result = self.rt.block_on(self.worker.enqueue_books(ids));
+        if result.is_err() {
+            log_worker_err(result);
+            return;
+        }
+        player.append(items);
+        let _ = self.filter.activate_action("win.reload-queue", None);
     }
 
     /// Insert the selected books after the playing item (16.5h Play Next): the
@@ -741,8 +765,7 @@ impl Inner {
 
     /// Open the per-book playback settings dialog for the selected book (Phase
     /// 7c-iii, the podcast `open_settings` precedent): speed, Smart Speed, Voice
-    /// Boost. On save these per-book overrides are written through
-    /// `upsert_book_playback`, preserving the resume position / finished state.
+    /// Boost. Saving changes only the per-book overrides.
     fn prompt_book_settings(self: &Rc<Self>, parent: Option<&gtk::Window>) {
         let Some(book) = self.first_selected() else {
             return;
@@ -791,22 +814,17 @@ impl Inner {
             if resp != "save" {
                 return;
             }
-            // Preserve the resume position / finished / last_played; only the
-            // override columns change.
-            let playback = BookPlayback {
+            let result = inner.rt.block_on(inner.worker.set_book_playback_overrides(
                 book_id,
-                position: cur.as_ref().map(|p| p.position).unwrap_or(0.0),
-                finished: cur.as_ref().map(|p| p.finished).unwrap_or(false),
-                last_played: cur.as_ref().and_then(|p| p.last_played),
-                speed: Some(speed.value()),
-                smart_speed: Some(smart.is_active()),
-                voice_boost: Some(voice.is_active()),
-            };
-            log_worker_err(
-                inner
-                    .rt
-                    .block_on(inner.worker.upsert_book_playback(playback)),
-            );
+                Some(speed.value()),
+                Some(smart.is_active()),
+                Some(voice.is_active()),
+            ));
+            if result.is_err() {
+                log_worker_err(result);
+                inner.toast("Could not save playback settings");
+                return;
+            }
             inner.toast("Playback settings saved");
         });
         dialog.present(parent);

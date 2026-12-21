@@ -10,13 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use conservatory_core::db::{Episode, WorkerHandle};
+use conservatory_core::db::{Episode, Show, WorkerHandle};
 use conservatory_core::mover::managed_path;
 use reqwest::Client;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{FetchError, Result};
-use conservatory_core::secret::BasicAuth;
+use conservatory_core::secret::{BasicAuth, CredentialStore};
 
 /// A progress observer for a running download (16.5e): called per chunk with
 /// `(bytes written so far, expected total)`. The total comes from the response
@@ -36,6 +36,27 @@ pub async fn download_episode(
     auth: Option<&BasicAuth>,
 ) -> Result<PathBuf> {
     download_episode_with_progress(client, worker, root, episode, auth, None).await
+}
+
+/// Resolve stored credentials for a subscribed episode before downloading it.
+pub async fn download_subscribed_episode(
+    client: &Client,
+    worker: &WorkerHandle,
+    root: &Path,
+    episode: &Episode,
+    show: Option<&Show>,
+    credentials: Option<&CredentialStore>,
+    progress: Option<ProgressFn>,
+) -> Result<PathBuf> {
+    let auth = match (show, credentials) {
+        (Some(show), Some(store)) if show.id == episode.show_id => store
+            .resolve(show.auth_user.as_deref(), show.auth_pass_ref.as_deref())
+            .await
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    download_episode_with_progress(client, worker, root, episode, auth.as_ref(), progress).await
 }
 
 /// [`download_episode`] with an optional per-chunk progress callback (16.5e:

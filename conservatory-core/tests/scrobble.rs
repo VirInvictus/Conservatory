@@ -433,3 +433,59 @@ async fn now_playing_pings_both_services() {
     let lf_client = LastfmClient::new("key", "secret", "sess").with_base_url(lf.uri());
     assert!(lf_client.update_now_playing(&sample).await.is_ok());
 }
+
+#[tokio::test]
+async fn inactive_service_cannot_fill_the_active_service_batch() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("scrobble.db");
+    let worker = spawn_worker(db.clone()).unwrap();
+    let pool = ReadPool::new(db, 1).unwrap();
+    for time in 1..=55 {
+        worker
+            .enqueue_scrobble(listen("lastfm", "Other service", time), time)
+            .await
+            .unwrap();
+    }
+    worker
+        .enqueue_scrobble(listen("listenbrainz", "Active service", 56), 56)
+        .await
+        .unwrap();
+
+    let submitter = FakeSubmitter::new(Mode::Online);
+    let report = drain_ready(
+        &worker,
+        &pool,
+        ScrobbleService::ListenBrainz,
+        &submitter,
+        60,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.submitted, 1);
+    assert_eq!(submitter.accepted()[0].track, "Active service");
+    assert_eq!(count_pending_scrobbles(&pool.open().unwrap()).unwrap(), 55);
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn listenbrainz_token_validation_distinguishes_outages_from_rejection() {
+    for status in [429, 503, 401, 403] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/1/validate-token"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let client = ListenBrainzClient::new("fixture-token").with_base_url(server.uri());
+        let result = client.validate_token().await;
+        if matches!(status, 429 | 503) {
+            assert!(
+                matches!(result, Err(SubmitError::Transient(_))),
+                "{status}: {result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), None);
+        }
+    }
+}

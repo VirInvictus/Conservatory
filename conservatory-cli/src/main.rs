@@ -2041,9 +2041,8 @@ fn run_audiobook_play(
 }
 
 /// Set a book's per-book playback overrides (Phase 7c-ii). Reads the current
-/// `book_playback` row (or starts from a default), applies only the provided
-/// flags, and upserts it (preserving position / finished), then prints the
-/// resolved profile.
+/// book, updates the supplied settings without touching its cursor, then
+/// prints the resolved profile.
 #[cfg(feature = "audiobooks")]
 async fn run_audiobook_settings(
     db: PathBuf,
@@ -2052,44 +2051,26 @@ async fn run_audiobook_settings(
     smart_speed: Option<bool>,
     voice_boost: Option<bool>,
 ) -> Result<()> {
-    use conservatory_core::db::{BookPlayback, get_book, get_book_playback};
+    use conservatory_core::db::{get_book, get_book_playback};
     use conservatory_core::resolve_book_profile;
 
     let worker = spawn_worker(db.clone()).context("spawning worker")?;
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
 
-    let mut pb = {
-        let conn = pool.open().context("opening pool connection")?;
+    {
+        let conn = pool.open().context("opening read pool")?;
         get_book(&conn, book_id)
             .context("reading the book")?
             .with_context(|| format!("no book with id {book_id}"))?;
-        get_book_playback(&conn, book_id)
-            .context("reading playback")?
-            .unwrap_or(BookPlayback {
-                book_id,
-                position: 0.0,
-                finished: false,
-                last_played: None,
-                speed: None,
-                smart_speed: None,
-                voice_boost: None,
-            })
-    };
-    if let Some(s) = speed {
-        pb.speed = Some(s);
-    }
-    if let Some(b) = smart_speed {
-        pb.smart_speed = Some(b);
-    }
-    if let Some(b) = voice_boost {
-        pb.voice_boost = Some(b);
     }
     worker
-        .upsert_book_playback(pb.clone())
+        .set_book_playback_overrides(book_id, speed, smart_speed, voice_boost)
         .await
         .context("saving playback overrides")?;
 
-    let profile = resolve_book_profile(Some(&pb));
+    let conn = pool.open().context("opening read pool")?;
+    let playback = get_book_playback(&conn, book_id).context("reading playback")?;
+    let profile = resolve_book_profile(playback.as_ref());
     println!(
         "book {book_id}: speed {:.2}x, smart_speed {}, voice_boost {}",
         profile.speed, profile.smart_speed, profile.voice_boost
@@ -6304,25 +6285,24 @@ async fn run_podcast_download(db: PathBuf, episode_id: i64, root: PathBuf) -> Re
         (episode, show)
     };
 
-    // Resolve the show's Basic-auth credentials, if any (best-effort).
-    let creds = conservatory_podcasts::CredentialStore::secret_service()
-        .await
-        .ok();
-    let auth = match (&creds, &show) {
-        (Some(store), Some(s)) => store
-            .resolve(s.auth_user.as_deref(), s.auth_pass_ref.as_deref())
+    let creds = if show
+        .as_ref()
+        .is_some_and(|s| s.auth_user.is_some() && s.auth_pass_ref.is_some())
+    {
+        conservatory_podcasts::CredentialStore::secret_service()
             .await
             .ok()
-            .flatten(),
-        _ => None,
+    } else {
+        None
     };
-
-    let dst = conservatory_podcasts::download_episode(
+    let dst = conservatory_podcasts::download_subscribed_episode(
         &fetcher.client(),
         &worker,
         &root,
         &episode,
-        auth.as_ref(),
+        show.as_ref(),
+        creds.as_ref(),
+        None,
     )
     .await
     .context("downloading episode")?;

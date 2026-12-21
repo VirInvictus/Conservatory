@@ -5,8 +5,12 @@
 
 use std::path::Path;
 
-use conservatory_core::db::{Episode, ReadPool, Show, WorkerHandle, get_episode, spawn_worker};
-use conservatory_podcasts::{CredentialStore, Fetcher, download_episode};
+use conservatory_core::db::{
+    Episode, ReadPool, Show, WorkerHandle, get_episode, get_show, spawn_worker,
+};
+use conservatory_podcasts::{
+    CredentialStore, Fetcher, download_episode, download_subscribed_episode,
+};
 use tempfile::tempdir;
 use wiremock::matchers::{basic_auth, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -269,15 +273,18 @@ async fn basic_auth_gates_the_download() {
     // With the stored credential resolved through the in-memory store: success.
     let store = CredentialStore::in_memory();
     store.set("sample-ref", "s3cret").await.unwrap();
-    let auth = store
-        .resolve(Some("alice"), Some("sample-ref"))
-        .await
-        .unwrap();
-    assert!(auth.is_some());
-
-    download_episode(&client, &worker, &root, &episode, auth.as_ref())
-        .await
-        .unwrap();
+    let show = get_show(&pool.open().unwrap(), show_id).unwrap().unwrap();
+    download_subscribed_episode(
+        &client,
+        &worker,
+        &root,
+        &episode,
+        Some(&show),
+        Some(&store),
+        None,
+    )
+    .await
+    .unwrap();
     let conn = pool.open().unwrap();
     assert!(
         get_episode(&conn, episode.id)

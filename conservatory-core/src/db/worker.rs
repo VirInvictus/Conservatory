@@ -924,6 +924,24 @@ impl WorkerHandle {
             .await
     }
 
+    /// Update the provided settings without touching the book's resume cursor.
+    pub async fn set_book_playback_overrides(
+        &self,
+        book_id: i64,
+        speed: Option<f64>,
+        smart_speed: Option<bool>,
+        voice_boost: Option<bool>,
+    ) -> Result<()> {
+        self.dispatch(|reply| Command::SetBookPlaybackOverrides {
+            book_id,
+            speed,
+            smart_speed,
+            voice_boost,
+            reply,
+        })
+        .await
+    }
+
     /// Persist a book's absolute resume position during playback.
     pub async fn set_book_position(
         &self,
@@ -1642,6 +1660,21 @@ fn handle(conn: &mut Connection, command: Command) {
         }
         Command::UpsertBookPlayback { playback, reply } => {
             let _ = reply.send(writes::upsert_book_playback(conn, &playback));
+        }
+        Command::SetBookPlaybackOverrides {
+            book_id,
+            speed,
+            smart_speed,
+            voice_boost,
+            reply,
+        } => {
+            let _ = reply.send(writes::set_book_playback_overrides(
+                conn,
+                book_id,
+                speed,
+                smart_speed,
+                voice_boost,
+            ));
         }
         Command::SetBookPosition {
             book_id,

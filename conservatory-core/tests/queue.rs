@@ -1696,3 +1696,91 @@ fn set_shuffle_is_engine_authoritative() {
     player.shutdown();
     runtime.block_on(worker.shutdown_ack()).ok();
 }
+
+#[test]
+fn engine_starts_new_items_appended_or_inserted_after_eof() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let temp = tempdir().unwrap();
+    let worker = {
+        let _guard = runtime.enter();
+        spawn_worker(temp.path().join("library.db")).unwrap()
+    };
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio/sample.mp3");
+    let item = |id| PlayableItem {
+        track_id: id,
+        source: source.clone(),
+        profile: conservatory_core::resolve_episode_profile(None),
+        album_id: None,
+        kind: MediaKind::Track,
+        streaming: false,
+        chapters: [].into(),
+        segments: [].into(),
+    };
+    let player = player::spawn_null(worker.clone(), runtime.handle().clone()).unwrap();
+    let wait = |id, ended| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = player.snapshot();
+            if snap.track_id == Some(id) && snap.ended == ended {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "item {id} did not reach ended={ended}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    player.play_queue(vec![item(1)], 0);
+    wait(1, true);
+    player.append(vec![item(2)]);
+    player.pause();
+    wait(2, false);
+    player.play();
+    wait(2, true);
+    player.insert_items(1, vec![item(3)]);
+    player.pause();
+    wait(3, false);
+
+    player.shutdown();
+    runtime.block_on(worker.shutdown_ack()).unwrap();
+}
+
+#[test]
+fn repeat_all_stops_when_no_queue_item_can_play() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let temp = tempdir().unwrap();
+    let worker = {
+        let _guard = runtime.enter();
+        spawn_worker(temp.path().join("library.db")).unwrap()
+    };
+    let item = |id| PlayableItem {
+        track_id: id,
+        source: temp.path().join(format!("missing-{id}.mp3")),
+        profile: conservatory_core::resolve_episode_profile(None),
+        album_id: None,
+        kind: MediaKind::Track,
+        streaming: false,
+        chapters: [].into(),
+        segments: [].into(),
+    };
+    let player = player::spawn_null(worker.clone(), runtime.handle().clone()).unwrap();
+    player.set_repeat(Repeat::All);
+    player.play_queue(vec![item(1), item(2)], 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = player.snapshot();
+        if snap.ended && snap.track_id == Some(2) {
+            assert_eq!(snap.queue_len, 2);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the unplayable queue kept repeating"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    player.shutdown();
+    runtime.block_on(worker.shutdown_ack()).unwrap();
+}

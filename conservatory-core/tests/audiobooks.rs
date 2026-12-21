@@ -677,3 +677,52 @@ async fn delete_book_cascades_queue_playback_and_fts() {
 
     worker.shutdown_ack().await.unwrap();
 }
+
+#[tokio::test]
+async fn changing_book_overrides_preserves_a_live_cursor() {
+    let (_dir, worker, pool) = fresh().await;
+    let id = worker
+        .insert_book(sample_book("Book", "Audiobooks/Book"))
+        .await
+        .unwrap();
+
+    worker
+        .set_book_playback_overrides(id, Some(1.25), Some(true), None)
+        .await
+        .unwrap();
+    let original = get_book_playback(&pool.open().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.position, 0.0);
+    assert!(!original.finished);
+    assert_eq!(original.last_played, None);
+
+    worker.set_book_position(id, 333.0, Some(21)).await.unwrap();
+    worker
+        .set_book_playback_overrides(id, Some(1.5), None, Some(false))
+        .await
+        .unwrap();
+    let resumed = get_book_playback(&pool.open().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.position, 333.0);
+    assert_eq!(resumed.last_played, Some(ts(21)));
+    assert_eq!(resumed.speed, Some(1.5));
+    assert_eq!(resumed.smart_speed, Some(true));
+    assert_eq!(resumed.voice_boost, Some(false));
+
+    worker.complete_book(id, Some(22)).await.unwrap();
+    worker
+        .set_book_playback_overrides(id, None, Some(false), None)
+        .await
+        .unwrap();
+    let finished = get_book_playback(&pool.open().unwrap(), id)
+        .unwrap()
+        .unwrap();
+    assert!(finished.finished);
+    assert_eq!(finished.position, 0.0);
+    assert_eq!(finished.last_played, Some(ts(22)));
+    assert_eq!(finished.speed, Some(1.5));
+    assert_eq!(finished.smart_speed, Some(false));
+    worker.shutdown_ack().await.unwrap();
+}

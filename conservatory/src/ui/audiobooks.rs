@@ -148,21 +148,7 @@ pub fn build_audiobooks_view(
         remove.append(Some("Remove from Library\u{2026}"), Some("book.remove"));
         menu.append_section(None, &remove);
 
-        let popover = gtk::PopoverMenu::from_model(Some(&menu));
-        popover.set_parent(&grid);
-        grid.connect_destroy({
-            let menu = popover.downgrade();
-            move |_| {
-                if let Some(menu) = menu.upgrade()
-                    && menu.parent().is_some()
-                {
-                    menu.unparent();
-                }
-            }
-        });
-        popover.set_has_arrow(false);
-        popover.set_halign(gtk::Align::Start);
-        let _ = inner.menu.set(popover);
+        let _ = inner.menu.set(crate::ui::tab_context_menu(&grid, menu));
 
         let group = gtk::gio::SimpleActionGroup::new();
         let play = gtk::gio::SimpleAction::new("play", None);
@@ -185,11 +171,7 @@ pub fn build_audiobooks_view(
         {
             let inner = inner.clone();
             edit_action.connect_activate(move |_, _| {
-                let win = inner
-                    .menu
-                    .get()
-                    .and_then(|m| m.root())
-                    .and_downcast::<gtk::Window>();
+                let win = inner.filter.root().and_downcast::<gtk::Window>();
                 inner.prompt_bulk_edit(win.as_ref());
             });
         }
@@ -400,7 +382,7 @@ struct Inner {
     /// The book right-click menu (Phase 16a), parented to the shelf grid (set once
     /// the grid exists), and the tile position last right-clicked (the Play verb
     /// starts the queue from that book).
-    menu: OnceCell<gtk::PopoverMenu>,
+    menu: OnceCell<crate::ui::TabContextMenu>,
     context_pos: Cell<Option<usize>>,
     /// Swaps the grid for the empty-shelf status page (16.5g), with per-cause
     /// copy (fresh library vs no filter matches).
@@ -750,7 +732,7 @@ impl Inner {
         if !self.selection.is_selected(pos) {
             self.selection.select_item(pos, true);
         }
-        let Some(menu) = self.menu.get() else {
+        let Some(menu) = self.menu.get().and_then(|menu| menu.borrow().clone()) else {
             return;
         };
         if let Some(parent) = menu.parent() {

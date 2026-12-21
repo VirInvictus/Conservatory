@@ -1,5 +1,11 @@
 # Patch Notes
 
+## v0.10.11: fix desktop lifecycle and spectrum rendering (2026-12-21)
+
+- Browse decodes covers in short idle slices and caches recent covers by size. Reordering a playlist releases the dialog on close, accepts Escape, and logs failed moves. Saving or deleting an EQ preset updates the open picker. The playing glyph survives library refreshes, and full-screen Now Playing clears at queue end. (#40)
+- The visualizer reads valid PipeWire frames at their chunk offset and reuses its sample and FFT buffers. GTK can stop capture without waiting for PipeWire, and the spectrum stops redrawing when its bars settle. Capture stays on Conservatory's output. (#41)
+- Preferences hides ten settings with no effect on library layout, embedded tags, genre fallback, podcast downloads, or audiobook defaults. Existing values still round-trip through config.toml. (#46)
+
 ## v0.10.10: keep playback, queues, and scrobbles in sync (2026-12-21)
 
 - Resume a multi-file book paused and restart it at the beginning with Previous. Empty queues stop the player, appending or inserting after the end starts the new item, and Repeat All stops when every item fails. Eligible listens are saved when playback ends through queue commands or shutdown. (#30)

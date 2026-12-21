@@ -1,12 +1,12 @@
 # Conservatory — Application Specification
 
-**Version:** 0.10.10 (Phases 0–19 shipped, including Phase 9 (scrobbling, v0.3.1–v0.3.6), Phase 26 (de-adwaita, `0.3.0`), and the Phase 19 + 9 milestone (`v0.4.4`); v0.4.5 landed the Flatpak build-dependency modules, v0.5.0 the interaction tier, v0.6.0 the consumer wave, v0.7.0 the data-safety stamp, v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups (engine-authoritative shuffle, budgeted cover decodes), v0.9.2 the gate-defect wave (album-merge rendering, undo cover pruning, `.lrc` sidecar claiming), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), and v0.10.1 the Release-mint fix (issue #11). v0.10.2 fixes unknown-duration scrobble eligibility. v0.10.3 hardens import and mover recovery. See §17 and roadmap.md.)
+**Version:** 0.10.11 (Phases 0–19 shipped, including Phase 9 (scrobbling, v0.3.1–v0.3.6), Phase 26 (de-adwaita, `0.3.0`), and the Phase 19 + 9 milestone (`v0.4.4`); v0.4.5 landed the Flatpak build-dependency modules, v0.5.0 the interaction tier, v0.6.0 the consumer wave, v0.7.0 the data-safety stamp, v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups (engine-authoritative shuffle, budgeted cover decodes), v0.9.2 the gate-defect wave (album-merge rendering, undo cover pruning, `.lrc` sidecar claiming), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), and v0.10.1 the Release-mint fix (issue #11). v0.10.2 fixes unknown-duration scrobble eligibility. v0.10.3 hardens import and mover recovery. See §17 and roadmap.md.)
 **Target:** Wayland-native Linux desktops (Hyprland and GNOME both first-class), GTK4 ≥ 4.14, no libadwaita (§2.4, Phase 26)
 **Language:** Rust (2024 Edition)
 **Build System:** Cargo workspace (`conservatory-core` + `vir-search` (shared) + `conservatory-podcasts` + `conservatory-audiobooks` + `conservatory-cli` + `conservatory`) / Meson wrapper for Flatpak packaging
 **License:** GNU GPL v3.0 or later (forced by the GPL libraries libmpv links, the same license chain as Belfry; see §15)
 
-> **Status note.** This is the design contract. The decisions below are settled enough to build against. As of v0.10.10 the app is a music library manager, a real player, a full podcast client, and an audiobook player: Phases 0–19 (§17) have shipped, Phase 26 replaced libadwaita with the owned stylesheet (`0.3.0`), the Phase 19 + 9 milestone shipped as `v0.4.4` (scrobbling, the waveform seek bar, drag-drop import, the full-screen Now Playing view, the local credits), v0.5.0 landed the interaction tier, v0.6.0 the consumer wave onto gtk4 0.11 and the vir-gtk widget kit, v0.7.0 the data-safety stamp (the backup and restore verbs §9 always promised), v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups, v0.9.2 the gate-defect wave (issues #7, #8, and #9 from the tracker), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), with v0.10.1 a release-automation-only fix (issue #11). The build is no longer deferred (the original deferral and its rationale are preserved in §16.1 and §17 for the record, since they are the thing to re-read if the concurrency with Atrium proves a mistake). Detail that was provisional at first draft (exact schema columns, CLI verbs, config keys) is now implemented; the `docs/` references carry the firmed-up specifics. Genuinely open decisions are collected in §16, not scattered as silent guesses.
+> **Status note.** This is the design contract. The decisions below are settled enough to build against. As of v0.10.11 the app is a music library manager, a real player, a full podcast client, and an audiobook player: Phases 0–19 (§17) have shipped, Phase 26 replaced libadwaita with the owned stylesheet (`0.3.0`), the Phase 19 + 9 milestone shipped as `v0.4.4` (scrobbling, the waveform seek bar, drag-drop import, the full-screen Now Playing view, the local credits), v0.5.0 landed the interaction tier, v0.6.0 the consumer wave onto gtk4 0.11 and the vir-gtk widget kit, v0.7.0 the data-safety stamp (the backup and restore verbs §9 always promised), v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups, v0.9.2 the gate-defect wave (issues #7, #8, and #9 from the tracker), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), with v0.10.1 a release-automation-only fix (issue #11). The build is no longer deferred (the original deferral and its rationale are preserved in §16.1 and §17 for the record, since they are the thing to re-read if the concurrency with Atrium proves a mistake). Detail that was provisional at first draft (exact schema columns, CLI verbs, config keys) is now implemented; the `docs/` references carry the firmed-up specifics. Genuinely open decisions are collected in §16, not scattered as silent guesses.
 
 ---
 
@@ -414,7 +414,7 @@ This is the section that distinguishes Conservatory from everything else Brandon
 
 **Each media type lives under its own top-level folder beneath the library root:** `Music/` (this section), `Audiobooks/` (§5.7), and `Podcasts/` (§5.3). So one library root cleanly holds all three side by side.
 
-The database is truth; the on-disk tree is a *render* of a configurable path template, exactly as Calibre's "save to disk" template and beets' `paths:` config work. The default:
+The database is truth; the on-disk tree is a *render* of a path template, following Calibre's "save to disk" layout model. Music imports and organize use this layout:
 
 ```text
 <library root>/
@@ -426,7 +426,7 @@ The database is truth; the on-disk tree is a *render* of a configurable path tem
                 └── cover.jpg
 ```
 
-Default template string: `Music/{shelf_genre}/{albumartist}/{album} ({year})/{track:02} - {title}`. Because the layout is a render of the database, re-shelving an album is a *template-or-field change*, not a lock-in. The template is user-editable; `{shelf_genre}` is the only piece that depends on the genre decision in §5.2.
+Default template string: `Music/{shelf_genre}/{albumartist}/{album} ({year})/{track:02} - {title}`. Because the layout is a render of the database, re-shelving an album is a *template-or-field change*, not a lock-in. `{shelf_genre}` is the only piece that depends on the genre decision in §5.2. The loader preserves any saved template value (§10).
 
 > **Implemented in v0.0.23:** `DEFAULT_MUSIC_TEMPLATE` carries the `Music/` prefix. A library managed by an earlier build re-shelves into `Music/` on its next `organize` (the move is journaled + undoable like any other).
 
@@ -609,49 +609,15 @@ Read commands open the DB read-only at the process level. Write commands spin up
 
 ## 10. Configuration
 
-`~/.config/conservatory/config.toml`, optional, sane defaults.
+The optional file is `$XDG_CONFIG_HOME/conservatory/config.toml`, with `~/.config` as the fallback config directory. The glib-free loader lives in `conservatory-core` so the CLI can use it.
 
-```toml
-[library]
-root = "~/Conservatory"        # the default (§16.14); unset falls back to it
-path_template = "Music/{shelf_genre}/{albumartist}/{album} ({year})/{track:02} - {title}"
-import_mode = "copy"          # "copy" | "move"
-embed_tags_on_edit = true
+- `[library]` supplies `root` and `import_mode`. The default root is `~/Conservatory`, and imports default to copying originals.
+- `[browse]` holds the facet-pane and column layout (§3.2). `[sections]` selects the available media tabs at the next launch (§2.2).
+- `[scrobble]` holds scrobbling settings. The session token lives in the system secret store.
 
-[genre]
-default_unknown = "Unknown"
-# seed vocabulary source is OPEN (§16); empty until decided
+The loader preserves older values for `library.path_template`, `library.embed_tags_on_edit`, `genre.default_unknown`, `podcasts.library_subdir`, `podcasts.max_concurrent_downloads`, and the five `[audiobooks]` keys (`library_subdir`, `path_template`, `default_speed`, `smart_speed`, `voice_boost`). These keys have no runtime effect and appear only in saved configuration. Music and audiobook moves use the built-in templates (§5.1, §5.7). Per-show and per-book playback settings live in the database (§4.2, §4.5).
 
-[playback]
-gapless = true                # --gapless-audio=weak; crossfade is not offered (§6.2)
-replaygain = "album"          # "off" | "track" | "album"
-replaygain_preamp = 0.0       # dB, applied at the head volume stage (§6.2)
-replaygain_clip = "prevent"   # "prevent" | "allow"
-# podcast Smart Speed / Voice Boost defaults inherited from Belfry config shape
-
-[audio]                       # the DSP chain + output (§6.2, §6.5; Phase 5.5)
-output_backend = "auto"       # "auto" | "pipewire" | "pulse" | "alsa" | "jack"
-eq_preset = "flat"            # named EQ preset; "flat" is a no-op chain
-# EQ bands and compressor / limiter / leveler settings live with the preset, not inline
-
-[scrobble]                    # optional, off by default (§14, Phase 9)
-enabled = false
-service = "listenbrainz"      # "listenbrainz" | "lastfm"
-# token stored in libsecret, not the config file
-
-[podcasts]
-library_subdir = "Podcasts"
-max_concurrent_downloads = 3
-
-[audiobooks]
-library_subdir = "Audiobooks"
-path_template = "Audiobooks/{author}/{series}/{series_index:02}. {title} ({year})"
-default_speed = 1.0           # per-book overrides live in book_playback (§4.5)
-smart_speed = true            # spoken-word profile shared with podcasts (§6.3)
-voice_boost = false
-```
-
-**Ownership note (Phase 10a).** The config file is the source of truth for the app/library-level sections above: `[library]`, `[genre]`, `[podcasts]`, `[audiobooks]`, and the `[browse]` facet-pane layout (§3.2). The **audio engine state** (`[playback]` ReplayGain plus the `[audio]` EQ / DSP / output) is **DB-canonical**: it lives in the `audio_state` and `eq_state` singletons, which the Sound dialog (Phase 5.5) mutates live and the engine reads. Binding those blocks to the config file is deferred (it would duplicate working, live-tuned state); the `[playback]`/`[audio]` keys above describe the intended config surface, not the current loader. The config loader is glib-free (in `conservatory-core`) so it stays CLI-testable; the file resolves at `$XDG_CONFIG_HOME/conservatory/config.toml`.
+The `audio_state` and `eq_state` database records own ReplayGain, EQ, DSP and output settings (§6.2, §6.5). The Sound page applies changes live and persists them through the library worker.
 
 ---
 

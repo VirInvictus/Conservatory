@@ -1,16 +1,11 @@
 //! Persisted user configuration (spec §10, Phase 10a).
 //!
-//! Conservatory's first `config.toml`, at `$XDG_CONFIG_HOME/conservatory/`
-//! (falling back to `~/.config`). It owns the app/library-level settings that
-//! are not otherwise persisted: the library root, the import/path-template
-//! defaults, the genre fallback, the podcast/audiobook subdirs and book
-//! defaults, and the browse facet-pane layout.
+//! The file holds the library root, import mode, browse layout, enabled tabs
+//! and scrobbling settings. The older music template, tag write-back, genre,
+//! podcast and audiobook defaults still round-trip for compatibility.
 //!
-//! It deliberately does **not** own the audio engine state (ReplayGain, EQ,
-//! DSP, output): that stays in the SQLite singletons (`audio_state`,
-//! `eq_state`), which the Sound dialog mutates live and the engine reads. The
-//! spec §10 `[playback]`/`[audio]` blocks are DB-canonical for now; binding
-//! them to the file is deferred (spec §10 note).
+//! Audio state stays in the SQLite singletons (`audio_state`, `eq_state`).
+//! The Sound page changes those records and applies settings to the engine.
 //!
 //! Every section uses `#[serde(default)]`, so a partial or absent file loads to
 //! the documented defaults and a round-trip is lossless. Loading a missing file
@@ -62,7 +57,7 @@ impl Default for SectionsConfig {
     }
 }
 
-/// `[library]`: where the managed tree lives and how music is filed into it.
+/// `[library]`: the managed root and import mode, plus preserved older keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryConfig {
@@ -72,39 +67,34 @@ pub struct LibraryConfig {
     /// stutter). `None` only when `$HOME` is unset (the GTK binary then has no
     /// library to browse, exactly as before a default existed).
     pub root: Option<PathBuf>,
-    /// The music save-to-disk template (spec §5.7).
+    /// Preserved music template key (spec §10).
     pub path_template: String,
     /// Copy (leave originals) or move (consume them) on import.
     pub import_mode: ImportMode,
-    /// Write curated metadata back into files on edit (spec §5.5).
+    /// Preserved tag write-back key (spec §10).
     pub embed_tags_on_edit: bool,
 }
 
-/// `[genre]`: the shelf-genre fallback (spec §5.2).
+/// `[genre]`: preserved shelf-genre fallback key (spec §10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GenreConfig {
-    /// The filed-under value for an album with no resolvable genre.
     pub default_unknown: String,
 }
 
-/// `[podcasts]`: subscription-wide defaults (spec §8).
+/// `[podcasts]`: preserved download defaults (spec §10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PodcastsConfig {
-    /// The subdir of the library root podcast downloads land under.
     pub library_subdir: String,
-    /// Cap on simultaneous episode downloads.
     pub max_concurrent_downloads: u32,
 }
 
-/// `[audiobooks]`: book import defaults (spec §3.8). Per-book overrides live in
-/// `book_playback`; these are the defaults a new book inherits.
+/// `[audiobooks]`: preserved import and playback defaults (spec §10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudiobooksConfig {
     pub library_subdir: String,
-    /// The audiobook save-to-disk template (spec §5.7).
     pub path_template: String,
     pub default_speed: f64,
     pub smart_speed: bool,
@@ -425,6 +415,47 @@ mod tests {
         assert_eq!(config.library.import_mode, ImportMode::Move);
         assert_eq!(config.library.import_mode.to_move_mode(), MoveMode::Move);
         assert!(!config.library.embed_tags_on_edit);
+    }
+
+    #[test]
+    fn previous_preferences_survive_an_unrelated_change() {
+        let original: Config = toml::from_str(
+            r#"
+            [library]
+            path_template = "{title}"
+            embed_tags_on_edit = false
+            [genre]
+            default_unknown = "Unfiled"
+            [podcasts]
+            library_subdir = "Feeds"
+            max_concurrent_downloads = 9
+            [audiobooks]
+            library_subdir = "Books"
+            path_template = "{author}/{title}"
+            default_speed = 1.45
+            smart_speed = false
+            voice_boost = true
+        "#,
+        )
+        .unwrap();
+
+        let mut edited = original.clone();
+        edited.library.import_mode = ImportMode::Move;
+        let saved = to_toml_string(&edited).unwrap();
+        let mut restored: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.library.import_mode, ImportMode::Move);
+        restored.library.import_mode = original.library.import_mode;
+        assert_eq!(restored, original);
+        assert_eq!(restored.library.path_template, "{title}");
+        assert!(!restored.library.embed_tags_on_edit);
+        assert_eq!(restored.genre.default_unknown, "Unfiled");
+        assert_eq!(restored.podcasts.library_subdir, "Feeds");
+        assert_eq!(restored.podcasts.max_concurrent_downloads, 9);
+        assert_eq!(restored.audiobooks.library_subdir, "Books");
+        assert_eq!(restored.audiobooks.path_template, "{author}/{title}");
+        assert_eq!(restored.audiobooks.default_speed, 1.45);
+        assert!(!restored.audiobooks.smart_speed);
+        assert!(restored.audiobooks.voice_boost);
     }
 
     #[test]

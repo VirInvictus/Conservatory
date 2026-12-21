@@ -145,7 +145,7 @@ mod imp {
         // column, so the poll only walks the store when playback actually moves.
         pub status_left: OnceCell<gtk::Label>,
         pub status_right: OnceCell<gtk::Label>,
-        pub last_play_state: Cell<(Option<i64>, bool)>,
+        pub last_play_state: Cell<Option<(Option<i64>, bool)>>,
         /// The window's authoritative shuffle flag. The engine snapshot is a
         /// ~100 ms-polled cache, so a toggle followed quickly by a double-click
         /// read a stale flag there and the play ran linearly ("shuffle doesn't
@@ -1459,19 +1459,10 @@ impl ConservatoryWindow {
         eq_group.add(&slider_box);
 
         // Preset picker: the named presets plus a trailing "Custom" marker.
-        let preset_names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
-        let custom_index = preset_names.len() as u32;
-        let mut items: Vec<&str> = preset_names.iter().map(String::as_str).collect();
-        items.push(sound::CUSTOM_LABEL);
-        let (preset_row_w, preset_row) = rows::combo_row("Preset", None, &items);
-        let initial = match sound::match_preset(&state.bands, &presets) {
-            Some(name) => preset_names
-                .iter()
-                .position(|n| *n == name)
-                .map_or(custom_index, |i| i as u32),
-            None => custom_index,
-        };
-        preset_row.set_selected(initial);
+        let (preset_row_w, preset_row) =
+            rows::combo_row("Preset", None, &sound::preset_labels(&presets));
+        let initial = sound::match_preset(&state.bands, &presets, state.preset.as_deref());
+        preset_row.set_selected(sound::preset_index(&presets, initial.as_deref()));
 
         let save_btn = gtk::Button::with_label("Save as…");
         let delete_btn = gtk::Button::with_label("Delete");
@@ -1497,20 +1488,21 @@ impl ConservatoryWindow {
         for (i, slider) in sliders.iter().enumerate() {
             let weak = self.downgrade();
             let suppress = suppress.clone();
-            let preset_row = preset_row.clone();
+            let picker = preset_row.downgrade();
             slider.connect_value_changed(move |s| {
                 if suppress.get() {
                     return;
                 }
-                let gain = s.value();
                 if let Some(win) = weak.upgrade()
                     && let Some(player) = win.imp().player.get()
                 {
-                    player.set_eq_band(i, gain);
+                    player.set_eq_band(i, s.value());
                 }
-                suppress.set(true);
-                preset_row.set_selected(custom_index);
-                suppress.set(false);
+                if let Some(picker) = picker.upgrade()
+                    && let Some(model) = picker.model()
+                {
+                    picker.set_selected(model.n_items() - 1);
+                }
             });
         }
 
@@ -1519,37 +1511,32 @@ impl ConservatoryWindow {
             let weak = self.downgrade();
             let suppress = suppress.clone();
             let sliders = sliders.clone();
-            let names = preset_names.clone();
             preset_row.connect_selected_notify(move |row| {
-                if suppress.get() || row.selected() == custom_index {
-                    return;
-                }
-                if let (Some(win), Some(name)) =
-                    (weak.upgrade(), names.get(row.selected() as usize))
+                if !suppress.get()
+                    && let (Some(win), Some(name)) = (weak.upgrade(), sound::selected_preset(row))
                 {
-                    win.load_eq_preset(name, &sliders, &suppress);
+                    win.load_eq_preset(&name, &sliders, &suppress);
                 }
             });
         }
 
-        // Save / Delete / Reset.
         {
             let weak = self.downgrade();
             let sliders = sliders.clone();
+            let picker = preset_row.downgrade();
+            let suppress = suppress.clone();
             save_btn.connect_clicked(move |btn| {
                 if let Some(win) = weak.upgrade() {
-                    win.prompt_save_eq_preset(&sliders, btn);
-                }
-            });
-        }
-        {
-            let weak = self.downgrade();
-            let preset_row = preset_row.clone();
-            let names = preset_names.clone();
-            delete_btn.connect_clicked(move |_| {
-                let idx = preset_row.selected();
-                if let (Some(win), Some(name)) = (weak.upgrade(), names.get(idx as usize)) {
-                    win.delete_eq_preset(name);
+                    let picker = picker.clone();
+                    let suppress = suppress.clone();
+                    win.prompt_save_eq_preset(&sliders, btn, move |win, name| {
+                        if let Some(picker) = picker.upgrade() {
+                            let presets = win.eq_presets();
+                            suppress.set(true);
+                            sound::replace_presets(&picker, &presets, Some(name));
+                            suppress.set(false);
+                        }
+                    });
                 }
             });
         }
@@ -1557,28 +1544,47 @@ impl ConservatoryWindow {
             let weak = self.downgrade();
             let sliders = sliders.clone();
             let suppress = suppress.clone();
-            let preset_row = preset_row.clone();
+            let picker = preset_row.clone();
+            delete_btn.connect_clicked(move |_| {
+                if let (Some(win), Some(name)) = (weak.upgrade(), sound::selected_preset(&picker))
+                    && win.delete_eq_preset(&name)
+                {
+                    let bands = read_slider_bands(&sliders);
+                    let presets = win.eq_presets();
+                    let selected = sound::match_preset(&bands, &presets, None);
+                    suppress.set(true);
+                    sound::replace_presets(&picker, &presets, selected.as_deref());
+                    suppress.set(false);
+                    win.persist_eq(bands, selected);
+                }
+            });
+        }
+        {
+            let weak = self.downgrade();
+            let sliders = sliders.clone();
+            let suppress = suppress.clone();
+            let picker = preset_row.clone();
             reset_btn.connect_clicked(move |_| {
                 let Some(win) = weak.upgrade() else { return };
                 suppress.set(true);
                 for s in sliders.iter() {
                     s.set_value(0.0);
                 }
-                preset_row.set_selected(0); // Flat is seeded first
+                picker.set_selected(sound::preset_index(&win.eq_presets(), Some("Flat")));
                 suppress.set(false);
                 win.persist_and_apply_eq([0.0; EQ_CENTRES.len()], Some("Flat".to_string()));
             });
         }
 
-        // Persist the final slider state on close (live drags apply instantly but
-        // are saved here; explicit actions above persist immediately).
+        // Slider drags apply live. Save the final bands and current preset on close.
         {
             let weak = self.downgrade();
-            let sliders = sliders.clone();
             dialog.connect_close_request(move |_| {
                 if let Some(win) = weak.upgrade() {
                     let bands = read_slider_bands(&sliders);
-                    let preset = sound::match_preset(&bands, &presets);
+                    let selected = sound::selected_preset(&preset_row);
+                    let preset =
+                        sound::match_preset(&bands, &win.eq_presets(), selected.as_deref());
                     win.persist_eq(bands, preset);
                 }
                 glib::Propagation::Proceed
@@ -1776,10 +1782,8 @@ impl ConservatoryWindow {
         inspector.show(&title, &fields, cover_abs.as_deref(), accent);
     }
 
-    /// The General preferences page (Phase 10b): the `[library]` and `[genre]`
-    /// sections of `config.toml`. Each row mutates the shared `config`; the
-    /// dialog saves it on close. The library root applies on the next launch
-    /// (the running session holds the root it started with).
+    /// The library root, import mode and enabled sections. The dialog writes
+    /// them to config.toml on close, ready for the next launch.
     fn build_general_page(&self, config: &Rc<RefCell<Config>>) -> gtk::ScrolledWindow {
         let (page, content) = pref_page();
 
@@ -1822,20 +1826,6 @@ impl ConservatoryWindow {
         }
         lib_group.add(&root_row);
 
-        let (tmpl_row, tmpl) = rows::entry_row(
-            Some("Music path template"),
-            None,
-            Some(&config.borrow().library.path_template),
-            None,
-        );
-        {
-            let config = config.clone();
-            tmpl.connect_changed(move |e| {
-                config.borrow_mut().library.path_template = e.text().to_string();
-            });
-        }
-        lib_group.add(&tmpl_row);
-
         let (import_row, import) = rows::combo_row(
             "Import mode",
             Some("Copy leaves originals; Move consumes them"),
@@ -1850,38 +1840,7 @@ impl ConservatoryWindow {
         }
         lib_group.add(&import_row);
 
-        let (embed_row, embed) = rows::switch_row(
-            "Embed tags on edit",
-            Some("Write curated metadata back into files"),
-        );
-        embed.set_active(config.borrow().library.embed_tags_on_edit);
-        {
-            let config = config.clone();
-            embed.connect_active_notify(move |s| {
-                config.borrow_mut().library.embed_tags_on_edit = s.is_active();
-            });
-        }
-        lib_group.add(&embed_row);
         content.append(lib_group.widget());
-
-        // The "next launch" promise is honest for the layout panes above; the
-        // unknown-genre entry below is the exception: nothing reads the setting
-        // yet (the resolver hardcodes "Unknown"), it is persisted only.
-        let genre_group = rows::group(Some("Genre"), Some("Takes effect on the next launch."));
-        let (unknown_row, unknown) = rows::entry_row(
-            Some("Default unknown genre"),
-            None,
-            Some(&config.borrow().genre.default_unknown),
-            None,
-        );
-        {
-            let config = config.clone();
-            unknown.connect_changed(move |e| {
-                config.borrow_mut().genre.default_unknown = e.text().to_string();
-            });
-        }
-        genre_group.add(&unknown_row);
-        content.append(genre_group.widget());
 
         // Sections (Phase 16e): which media tabs to show. Disabling one skips
         // building its tab and starting its subsystem at the next launch. The
@@ -2295,10 +2254,7 @@ impl ConservatoryWindow {
         page
     }
 
-    /// The Library preferences page (Phase 10b): the `[podcasts]` and
-    /// `[audiobooks]` sections of `config.toml`. The facet-pane configuration
-    /// (spec §3.2) joins this page in Phase 10c. Kept `#[cfg]`-free: these are
-    /// plain config rows, present in the music-only build too.
+    /// Browse pane and track column settings, available in every build.
     fn build_library_page(&self, config: &Rc<RefCell<Config>>) -> gtk::ScrolledWindow {
         let (page, content) = pref_page();
 
@@ -2397,96 +2353,6 @@ impl ConservatoryWindow {
         }
         columns_group.add(&row_style_row);
         content.append(columns_group.widget());
-
-        let pod_group = rows::group(Some("Podcasts"), Some("Takes effect on the next launch."));
-
-        let (pod_subdir_row, pod_subdir) = rows::entry_row(
-            Some("Library subfolder"),
-            None,
-            Some(&config.borrow().podcasts.library_subdir),
-            None,
-        );
-        {
-            let config = config.clone();
-            pod_subdir.connect_changed(move |e| {
-                config.borrow_mut().podcasts.library_subdir = e.text().to_string();
-            });
-        }
-        pod_group.add(&pod_subdir_row);
-
-        let (pod_max_row, pod_max) =
-            rows::spin_row("Max concurrent downloads", None, 1.0, 16.0, 1.0);
-        pod_max.set_value(config.borrow().podcasts.max_concurrent_downloads as f64);
-        {
-            let config = config.clone();
-            pod_max.connect_value_notify(move |r| {
-                config.borrow_mut().podcasts.max_concurrent_downloads = r.value() as u32;
-            });
-        }
-        pod_group.add(&pod_max_row);
-        content.append(pod_group.widget());
-
-        let book_group = rows::group(Some("Audiobooks"), Some("Takes effect on the next launch."));
-
-        let (book_subdir_row, book_subdir) = rows::entry_row(
-            Some("Library subfolder"),
-            None,
-            Some(&config.borrow().audiobooks.library_subdir),
-            None,
-        );
-        {
-            let config = config.clone();
-            book_subdir.connect_changed(move |e| {
-                config.borrow_mut().audiobooks.library_subdir = e.text().to_string();
-            });
-        }
-        book_group.add(&book_subdir_row);
-
-        let (book_tmpl_row, book_tmpl) = rows::entry_row(
-            Some("Path template"),
-            None,
-            Some(&config.borrow().audiobooks.path_template),
-            None,
-        );
-        {
-            let config = config.clone();
-            book_tmpl.connect_changed(move |e| {
-                config.borrow_mut().audiobooks.path_template = e.text().to_string();
-            });
-        }
-        book_group.add(&book_tmpl_row);
-
-        let (book_speed_row, book_speed) = rows::spin_row("Default speed", None, 0.5, 3.0, 0.05);
-        book_speed.set_digits(2);
-        book_speed.set_value(config.borrow().audiobooks.default_speed);
-        {
-            let config = config.clone();
-            book_speed.connect_value_notify(move |r| {
-                config.borrow_mut().audiobooks.default_speed = r.value();
-            });
-        }
-        book_group.add(&book_speed_row);
-
-        let (book_ss_row, book_ss) = rows::switch_row("Smart Speed", None);
-        book_ss.set_active(config.borrow().audiobooks.smart_speed);
-        {
-            let config = config.clone();
-            book_ss.connect_active_notify(move |s| {
-                config.borrow_mut().audiobooks.smart_speed = s.is_active();
-            });
-        }
-        book_group.add(&book_ss_row);
-
-        let (book_vb_row, book_vb) = rows::switch_row("Voice Boost", None);
-        book_vb.set_active(config.borrow().audiobooks.voice_boost);
-        {
-            let config = config.clone();
-            book_vb.connect_active_notify(move |s| {
-                config.borrow_mut().audiobooks.voice_boost = s.is_active();
-            });
-        }
-        book_group.add(&book_vb_row);
-        content.append(book_group.widget());
 
         page
     }
@@ -2887,7 +2753,12 @@ impl ConservatoryWindow {
     }
 
     /// Prompt for a name and save the current sliders as a preset (Phase 5.5b-ii).
-    fn prompt_save_eq_preset(&self, sliders: &[gtk::Scale], anchor: &gtk::Button) {
+    fn prompt_save_eq_preset(
+        &self,
+        sliders: &[gtk::Scale],
+        anchor: &gtk::Button,
+        on_saved: impl Fn(&Self, &str) + 'static,
+    ) {
         let bands = read_slider_bands(sliders);
         let entry = gtk::Entry::builder()
             .placeholder_text("Preset name")
@@ -2908,25 +2779,41 @@ impl ConservatoryWindow {
             if name.is_empty() {
                 return;
             }
-            if let Some(win) = weak.upgrade() {
-                if let (Some(worker), Some(rt)) = (win.imp().worker.get(), win.imp().runtime.get())
-                {
-                    log_worker_err(rt.block_on(worker.save_eq_preset(name.clone(), bands)));
+            if let Some(win) = weak.upgrade()
+                && let (Some(worker), Some(rt)) = (win.imp().worker.get(), win.imp().runtime.get())
+            {
+                let result = rt.block_on(worker.save_eq_preset(name.clone(), bands));
+                let saved = result.is_ok();
+                log_worker_err(result);
+                if saved {
+                    on_saved(&win, &name);
+                    win.persist_and_apply_eq(bands, Some(name));
                 }
-                win.persist_and_apply_eq(bands, Some(name));
             }
         });
         dialog.present(Some(anchor));
     }
 
+    fn eq_presets(&self) -> Vec<conservatory_core::db::EqPreset> {
+        self.imp()
+            .pool
+            .get()
+            .and_then(|pool| pool.open().ok())
+            .and_then(|conn| list_eq_presets(&conn).ok())
+            .unwrap_or_default()
+    }
+
     /// Delete a named preset (Phase 5.5b-ii); `Flat` is protected.
-    fn delete_eq_preset(&self, name: &str) {
-        if name == "Flat" {
-            return;
+    fn delete_eq_preset(&self, name: &str) -> bool {
+        if name != "Flat"
+            && let (Some(worker), Some(rt)) = (self.imp().worker.get(), self.imp().runtime.get())
+        {
+            let result = rt.block_on(worker.delete_eq_preset(name.to_string()));
+            let deleted = result.is_ok();
+            log_worker_err(result);
+            return deleted;
         }
-        if let (Some(worker), Some(rt)) = (self.imp().worker.get(), self.imp().runtime.get()) {
-            log_worker_err(rt.block_on(worker.delete_eq_preset(name.to_string())));
-        }
+        false
     }
 
     /// Persist the active EQ state through the worker (Phase 5.5b-ii).
@@ -5139,6 +5026,9 @@ impl ConservatoryWindow {
                 imp.last_shown.set(None);
                 imp.last_index.set(None);
                 now.clear();
+                if let Some(full) = imp.now_playing_full.get() {
+                    full.clear();
+                }
                 self.refresh_now_playing(None, None);
                 *imp.tech_static.borrow_mut() = (None, None, None);
                 if let Some(label) = imp.status_left.get() {
@@ -5375,10 +5265,10 @@ impl ConservatoryWindow {
         let is_track = snap.kind == Some(MediaKind::Track) && !snap.ended;
         let playing_id = if is_track { snap.track_id } else { None };
         let state = (playing_id, snap.paused);
-        if imp.last_play_state.get() == state {
+        if imp.last_play_state.get() == Some(state) {
             return;
         }
-        imp.last_play_state.set(state);
+        imp.last_play_state.set(Some(state));
         let n = leaf.store.n_items();
         for i in 0..n {
             if let Some(row) = leaf.store.item(i).and_downcast::<TrackRow>() {
@@ -6701,20 +6591,23 @@ impl ConservatoryWindow {
             .build();
 
         // Rebuilt after every change: positions shift under any move, and a
-        // plain re-read keeps the dialog honest without diffing. The Rc cell
-        // breaks the cycle (the rebuild closure's per-row callbacks invoke it).
+        // re-read keeps positions current. The window owns the rebuild callback.
+        // Its weak links let the window and its rows go away together.
         let list_box = gtk::ListBox::new();
         list_box.add_css_class("navigation-sidebar");
         type RebuildFn = Rc<dyn Fn()>;
         let rebuild_cell: Rc<std::cell::RefCell<Option<RebuildFn>>> =
             Rc::new(std::cell::RefCell::new(None));
         let rebuild = {
-            let list_box = list_box.clone();
+            let list_box = list_box.downgrade();
             let pool = pool.clone();
             let rt = rt.clone();
             let worker = worker.clone();
-            let cell = rebuild_cell.clone();
+            let cell = Rc::downgrade(&rebuild_cell);
             move || {
+                let (Some(list_box), Some(cell)) = (list_box.upgrade(), cell.upgrade()) else {
+                    return;
+                };
                 let rebuild = match cell.borrow().as_ref() {
                     Some(f) => f.clone(),
                     None => return,
@@ -6796,9 +6689,12 @@ impl ConservatoryWindow {
                                         bias,
                                         count,
                                     ) as i64;
-                                    let _ =
+                                    let result =
                                         rt.block_on(worker.reorder_playlist_entry(pid, src, to));
+                                    let moved = result.is_ok();
+                                    log_worker_err(result);
                                     rebuild();
+                                    return moved;
                                 }
                                 return true;
                             }
@@ -6821,6 +6717,11 @@ impl ConservatoryWindow {
             .child(&list_box)
             .build();
         window.set_child(Some(&scroller));
+        window.connect_close_request(move |_| {
+            rebuild_cell.borrow_mut().take();
+            glib::Propagation::Proceed
+        });
+        crate::ui::close_on_escape(&window);
         window.present();
     }
 
@@ -7076,6 +6977,8 @@ impl ConservatoryWindow {
             return;
         };
         leaf.set_master(&load_master(pool));
+        imp.last_play_state.set(None);
+        self.refresh_play_glyphs();
     }
 
     fn cascade_pane0(&self) {
@@ -7273,6 +7176,49 @@ fn import_mode_from_index(index: u32) -> ImportMode {
 #[cfg(test)]
 mod tests {
     use super::{ImportMode, import_mode_from_index, import_mode_index, is_narrow, view_page_name};
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn preferences_show_active_library_settings() {
+        use super::{Config, ConservatoryWindow, Rc, RefCell, glib, gtk};
+        use gtk::prelude::*;
+
+        fn label_texts(widget: &gtk::Widget, labels: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                labels.push(label.text().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                label_texts(&widget, labels);
+                child = widget.next_sibling();
+            }
+        }
+
+        gtk::init().unwrap();
+        let window: ConservatoryWindow = glib::Object::new();
+        let config = Rc::new(RefCell::new(Config::default()));
+        let general = window.build_general_page(&config);
+        let library = window.build_library_page(&config);
+        let mut labels = Vec::new();
+        label_texts(general.upcast_ref(), &mut labels);
+        label_texts(library.upcast_ref(), &mut labels);
+        for active in ["Library root", "Import mode", "Sections", "Browse panes"] {
+            assert!(labels.iter().any(|label| label == active), "{active}");
+        }
+        for hidden in [
+            "Music path template",
+            "Embed tags on edit",
+            "Default unknown genre",
+            "Library subfolder",
+            "Max concurrent downloads",
+            "Path template",
+            "Default speed",
+            "Smart Speed",
+            "Voice Boost",
+        ] {
+            assert!(!labels.iter().any(|label| label == hidden), "{hidden}");
+        }
+    }
 
     #[test]
     fn narrow_crossing_matches_the_old_breakpoint() {

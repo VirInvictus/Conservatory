@@ -8,10 +8,8 @@
 //! shown) and stopped when it unmaps, so it costs nothing while the drawer is
 //! closed.
 //!
-//! Rendering downsamples the 192 capture bands into a smaller set of wide
-//! gradient bars (deep accent at the base brightening to a hot top), each with a
-//! slow-falling peak-hold cap and a faint mirrored reflection: the "sexier"
-//! analyzer of the full-bleed Now Playing rebuild.
+//! Each capture band has a gradient bar, a slow-falling peak cap, and a
+//! faint mirrored reflection.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,6 +27,7 @@ use crate::viz::{N_BANDS, SpectrumTap};
 const HEIGHT: i32 = 140;
 /// Per-frame fall of the peak-hold caps (fraction of full height per tick).
 const PEAK_FALL: f32 = 0.006;
+const REST_LEVEL: f32 = 0.001;
 /// Kanagawa dragonRed (`#c4746e`), the default bar colour when no album accent.
 const DEFAULT_ACCENT: (f64, f64, f64) = (
     0xc4 as f64 / 255.0,
@@ -38,32 +37,73 @@ const DEFAULT_ACCENT: (f64, f64, f64) = (
 
 struct SpectrumState {
     tap: Option<SpectrumTap>,
-    /// The drawer is open (the area is mapped): one half of the capture gate.
+    tick: Option<gtk::TickCallbackId>,
     mapped: bool,
-    /// Conservatory is actively playing: the other half. The tap targets our mpv
-    /// node, which only exists while playing; running it otherwise would fall back
-    /// to the microphone (see `viz.rs`), so both must hold for the tap to live.
     playing: bool,
     smoother: SpectrumSmoother,
-    /// The smoothed bar levels (0..=1), one per band.
-    display: Vec<f32>,
-    /// The slow-falling peak-hold value per band (0..=1).
-    peaks: Vec<f32>,
+    peaks: [f32; N_BANDS],
     accent: Option<u32>,
 }
 
 impl SpectrumState {
-    /// Start the tap when (and only when) the drawer is open *and* playback is on;
-    /// stop it otherwise. Idempotent, so map/unmap and `set_playing` can all call
-    /// it freely.
-    fn refresh_tap(&mut self) {
-        let want = self.mapped && self.playing;
-        if want && self.tap.is_none() {
-            self.tap = Some(SpectrumTap::start());
-        } else if !want && let Some(tap) = self.tap.take() {
-            tap.stop();
-        }
+    fn reset_levels(&mut self) {
+        self.smoother.reset();
+        self.peaks.fill(0.0);
     }
+
+    fn advance(&mut self) -> bool {
+        if self.tap.as_ref().is_some_and(SpectrumTap::is_finished) {
+            self.tap = None;
+        }
+        let target = self.tap.as_ref().map_or([0.0; N_BANDS], SpectrumTap::bands);
+        let levels = self.smoother.update(&target);
+        for (peak, &level) in self.peaks.iter_mut().zip(levels) {
+            *peak = (*peak - PEAK_FALL).max(level);
+        }
+        let moving = self.tap.is_some() || self.peaks.iter().any(|&peak| peak > REST_LEVEL);
+        if !moving {
+            self.reset_levels();
+        }
+        moving
+    }
+}
+
+fn sync_capture(area: &gtk::DrawingArea, state: &Rc<RefCell<SpectrumState>>) {
+    let mut st = state.borrow_mut();
+    if st.mapped && st.playing {
+        if st.tap.is_none() {
+            st.tap = SpectrumTap::start();
+        }
+    } else {
+        st.tap = None;
+    }
+    if !st.mapped {
+        if let Some(tick) = st.tick.take() {
+            tick.remove();
+        }
+        st.reset_levels();
+        return;
+    }
+    if st.tick.is_some() || st.tap.is_none() {
+        return;
+    }
+
+    // The callback runs only during capture and the brief decay after playback.
+    let weak = Rc::downgrade(state);
+    st.tick = Some(area.add_tick_callback(move |area, _| {
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let mut st = state.borrow_mut();
+        let moving = st.advance();
+        area.queue_draw();
+        if moving {
+            glib::ControlFlow::Continue
+        } else {
+            st.tick.take();
+            glib::ControlFlow::Break
+        }
+    }));
 }
 
 /// The visualizer: the `DrawingArea` to mount, plus the shared state the window
@@ -74,20 +114,19 @@ pub struct Spectrum {
 }
 
 impl Spectrum {
-    /// Tint the bars with the playing item's accent (`None` falls back to the
-    /// Dragon red). The bars repaint on the next frame tick.
+    /// Tint the bars with the playing item's accent, or Dragon red by default.
     pub fn set_accent(&self, accent: Option<u32>) {
-        self.state.borrow_mut().accent = accent;
+        let mut st = self.state.borrow_mut();
+        if st.accent != accent {
+            st.accent = accent;
+            self.area.queue_draw();
+        }
     }
 
-    /// Tell the visualizer whether Conservatory is actively playing; the tap runs
-    /// only while it is (and the drawer is open). When it stops, the bars decay to
-    /// rest rather than freezing.
     pub fn set_playing(&self, playing: bool) {
-        let mut st = self.state.borrow_mut();
-        if st.playing != playing {
-            st.playing = playing;
-            st.refresh_tap();
+        if self.state.borrow().playing != playing {
+            self.state.borrow_mut().playing = playing;
+            sync_capture(&self.area, &self.state);
         }
     }
 }
@@ -102,12 +141,12 @@ pub fn build_spectrum() -> Spectrum {
 
     let state = Rc::new(RefCell::new(SpectrumState {
         tap: None,
+        tick: None,
         mapped: false,
         playing: false,
         // Per-frame blend: a brisk attack so peaks pop, a slow decay so bars fall.
         smoother: SpectrumSmoother::new(N_BANDS, 0.5, 0.12),
-        display: vec![0.0; N_BANDS],
-        peaks: vec![0.0; N_BANDS],
+        peaks: [0.0; N_BANDS],
         accent: None,
     }));
 
@@ -115,7 +154,14 @@ pub fn build_spectrum() -> Spectrum {
         let state = state.clone();
         move |_, cr, width, height| {
             let st = state.borrow();
-            draw_bars(cr, width, height, &st.display, &st.peaks, st.accent);
+            draw_bars(
+                cr,
+                width,
+                height,
+                st.smoother.levels(),
+                &st.peaks,
+                st.accent,
+            );
         }
     });
 
@@ -123,41 +169,16 @@ pub fn build_spectrum() -> Spectrum {
     // play-state (`set_playing`) this gates the capture.
     area.connect_map({
         let state = state.clone();
-        move |_| {
-            let mut st = state.borrow_mut();
-            st.mapped = true;
-            st.refresh_tap();
+        move |area| {
+            state.borrow_mut().mapped = true;
+            sync_capture(area, &state);
         }
     });
     area.connect_unmap({
         let state = state.clone();
-        move |_| {
-            let mut st = state.borrow_mut();
-            st.mapped = false;
-            st.refresh_tap();
-        }
-    });
-
-    // Frame-clock tick: smooth the latest bands (or zeros when not capturing, so
-    // the bars decay to rest), age the peak caps, and redraw at display rate.
-    area.add_tick_callback({
-        let state = state.clone();
-        let zeros = vec![0.0_f32; N_BANDS];
-        move |area, _clock| {
-            let mut st = state.borrow_mut();
-            // One bar per captured band (the dense foobar-style field). With no tap
-            // the target is zeros, so a pause / close lets the bars fall to rest.
-            let raw = st.tap.as_ref().map(|t| t.bands());
-            let target = raw.as_deref().unwrap_or(&zeros);
-            let smoothed = st.smoother.update(target).to_vec();
-            for (i, &level) in smoothed.iter().enumerate() {
-                let fallen = (st.peaks[i] - PEAK_FALL).max(0.0);
-                st.peaks[i] = fallen.max(level);
-            }
-            st.display = smoothed;
-            drop(st);
-            area.queue_draw();
-            glib::ControlFlow::Continue
+        move |area| {
+            state.borrow_mut().mapped = false;
+            sync_capture(area, &state);
         }
     });
 
@@ -257,6 +278,25 @@ fn unpack_rgb(rgb: u32) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_spectrum_decays_to_exact_rest_and_stops() {
+        let mut state = SpectrumState {
+            tap: None,
+            tick: None,
+            mapped: true,
+            playing: false,
+            smoother: SpectrumSmoother::new(N_BANDS, 0.5, 0.12),
+            peaks: [0.5; N_BANDS],
+            accent: None,
+        };
+        state.smoother.update(&[1.0; N_BANDS]);
+        assert!(state.advance());
+        let frames = (0..200).find(|_| !state.advance());
+        assert!(frames.is_some());
+        assert_eq!(state.smoother.levels(), &[0.0; N_BANDS]);
+        assert_eq!(state.peaks, [0.0; N_BANDS]);
+    }
 
     #[test]
     fn unpack_splits_channels() {

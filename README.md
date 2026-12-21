@@ -6,7 +6,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust-blue" alt="Language: Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/GTK-4.14%2B-4a86cf" alt="GTK 4.14+">
-  <img src="https://img.shields.io/badge/status-v0.10.10%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.10, in development">
+  <img src="https://img.shields.io/badge/status-v0.10.11%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.10.11, in development">
 </p>
 
 ---
@@ -158,7 +158,7 @@ Five workspace crates, plus the shared `vir-search` and `vir-gtk` libraries cons
 
 ## Project status
 
-**v0.10.10. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
+**v0.10.11. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
 
 Shipped, by phase (the [roadmap](roadmap.md) carries the sub-phase detail, the [patchnotes](patchnotes.md) the per-release notes):
 
@@ -201,6 +201,8 @@ Not built yet: the 1.0 endgame. The real-library verification session has run (t
 - **0.10.9, make write-back and diagnostics reliable:** Large write-back jobs keep their credits, the memory harness cleans up on error, and audio settings reject non-finite values.
 
 - **0.10.10, keep playback, queues, and scrobbles in sync:** Multi-file books resume paused, podcast and audiobook queues match the player, and each scrobble service drains its own outbox.
+
+- **0.10.11, desktop lifecycle and spectrum:** Browse keeps a bounded cover cache, Now Playing clears at queue end, and the spectrum rests when playback stops. Preferences shows settings the app uses.
 
 ## Documentation
 

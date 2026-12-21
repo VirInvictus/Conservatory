@@ -39,6 +39,9 @@ use crate::person_sort_name;
 /// [`plan_book_reorg`] / [`apply_book_reorg`] to re-shelve the files. Shared by
 /// the CLI `audiobook set` and the GTK bulk-edit dialog.
 pub async fn apply_book_edit(worker: &WorkerHandle, book_id: i64, edit: &BookEdit) -> Result<()> {
+    if edit.series_index.is_some_and(|index| !index.is_finite()) {
+        return Err(CoreError::Edit("series index must be finite".into()).into());
+    }
     if let Some(names) = &edit.authors {
         let mut ids = Vec::with_capacity(names.len());
         for name in names {

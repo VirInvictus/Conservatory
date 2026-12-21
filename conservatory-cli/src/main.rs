@@ -1793,6 +1793,10 @@ async fn run_audiobook_set(args: AudiobookSetArgs) -> Result<()> {
     use conservatory_core::db::{book_authors, get_book, series_for_book};
     use conservatory_core::mover::MoveMode;
 
+    anyhow::ensure!(
+        args.series_index.is_none_or(f64::is_finite),
+        "series index must be a finite number"
+    );
     if let Some(r) = args.rating
         && r > 5
     {
@@ -2254,6 +2258,7 @@ fn eq_show(db: PathBuf) -> Result<()> {
 
 async fn run_eq_set(db: PathBuf, band: usize, gain: f64) -> Result<()> {
     use conservatory_core::db::{EQ_BAND_COUNT, get_eq_state};
+    anyhow::ensure!(gain.is_finite(), "EQ gain must be finite");
     anyhow::ensure!(
         band < EQ_BAND_COUNT,
         "band must be 0..={}",
@@ -2318,6 +2323,7 @@ fn peq_show(db: PathBuf) -> Result<()> {
 
 async fn run_peq_set(db: PathBuf, idx: i64, frequency: f64, q: f64, gain: f64) -> Result<()> {
     use conservatory_core::db::{PEQ_MAX_BANDS, list_peq_bands};
+    anyhow::ensure!(gain.is_finite(), "parametric EQ gain must be finite");
     anyhow::ensure!(
         (0..PEQ_MAX_BANDS as i64).contains(&idx),
         "band index must be 0..={}",

@@ -238,6 +238,13 @@ pub(crate) fn set_track_replaygain(
     track_gain: Option<f64>,
     album_gain: Option<f64>,
 ) -> Result<()> {
+    if [track_gain, album_gain]
+        .into_iter()
+        .flatten()
+        .any(|gain| !gain.is_finite())
+    {
+        return Err(Error::Edit("ReplayGain values must be finite".into()));
+    }
     conn.execute(
         "UPDATE tracks SET replaygain_track = ?2, replaygain_album = ?3 WHERE id = ?1",
         params![track_id, track_gain, album_gain],
@@ -390,6 +397,9 @@ pub(crate) fn delete_perspective(conn: &Connection, id: i64) -> Result<()> {
 /// Overwrite the singleton active EQ state (Phase 5.5b): the live band values +
 /// the selected preset name (`None` for a custom edit).
 pub(crate) fn set_eq_state(conn: &Connection, state: &EqState) -> Result<()> {
+    if !state.bands.iter().all(|gain| gain.is_finite()) {
+        return Err(Error::Edit("graphic EQ gains must be finite".into()));
+    }
     conn.execute(
         "UPDATE eq_state SET preset_name = ?1, bands = ?2 WHERE id = 0",
         params![state.preset, EqState::format_bands(&state.bands)],
@@ -442,6 +452,9 @@ pub(crate) fn save_eq_preset(
     name: &str,
     bands: &[f64; EQ_BAND_COUNT],
 ) -> Result<()> {
+    if !bands.iter().all(|gain| gain.is_finite()) {
+        return Err(Error::Edit("graphic EQ gains must be finite".into()));
+    }
     conn.execute(
         "INSERT INTO eq_presets (name, bands) VALUES (?1, ?2)
          ON CONFLICT(name) DO UPDATE SET bands = excluded.bands",
@@ -463,6 +476,19 @@ pub(crate) fn delete_eq_preset(conn: &Connection, name: &str) -> Result<()> {
 /// only by its `enabled` flag.
 pub(crate) fn set_audio_state(conn: &Connection, state: &AudioState) -> Result<()> {
     let dsp = &state.dsp;
+    for (setting, value) in [
+        ("ReplayGain preamp", state.replaygain_preamp),
+        ("compressor threshold", dsp.comp.settings.threshold_db),
+        ("compressor ratio", dsp.comp.settings.ratio),
+        ("compressor attack", dsp.comp.settings.attack_ms),
+        ("compressor release", dsp.comp.settings.release_ms),
+        ("limiter ceiling", dsp.limiter.settings.ceiling_db),
+        ("leveler target peak", dsp.leveler.settings.target_peak),
+    ] {
+        if !value.is_finite() {
+            return Err(Error::Edit(format!("{setting} must be finite")));
+        }
+    }
     conn.execute(
         "UPDATE audio_state SET
             replaygain_mode = ?1, replaygain_preamp = ?2, replaygain_clip = ?3, gapless = ?4,
@@ -1827,6 +1853,9 @@ pub(crate) fn update_book(
     rating: Option<u8>,
     starred: Option<bool>,
 ) -> Result<()> {
+    if series_sequence.is_some_and(|index| !index.is_finite()) {
+        return Err(Error::Edit("series index must be finite".into()));
+    }
     conn.execute(
         "UPDATE books SET
             title = COALESCE(?2, title),

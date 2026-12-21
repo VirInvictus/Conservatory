@@ -517,6 +517,7 @@ pub fn writeback_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<WritebackRow
     const CHUNK: usize = 900;
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(CHUNK) {
+        let start = out.len();
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
             "SELECT t.id, t.file_path, t.format, t.title, t.track_no, t.disc_no,
@@ -559,7 +560,7 @@ pub fn writeback_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<WritebackRow
         for row in rows {
             out.push(row?);
         }
-        attach_credits(conn, &mut out)?;
+        attach_credits(conn, &mut out[start..])?;
     }
     Ok(out)
 }
@@ -1934,31 +1935,52 @@ pub fn get_audio_state(conn: &Connection) -> Result<AudioState> {
     let state = conn
         .query_row("SELECT * FROM audio_state WHERE id = 0", [], |row| {
             let resampler_raw: String = row.get("resampler_quality")?;
+            let defaults = AudioState::default();
+            // Older releases accepted infinite values into SQLite REAL columns.
+            let finite = |column: &str, fallback: f64| {
+                row.get::<_, f64>(column)
+                    .map(|value| if value.is_finite() { value } else { fallback })
+            };
             Ok(AudioState {
                 replaygain_mode: row.get("replaygain_mode")?,
-                replaygain_preamp: row.get("replaygain_preamp")?,
+                replaygain_preamp: finite("replaygain_preamp", defaults.replaygain_preamp)?,
                 replaygain_clip: row.get("replaygain_clip")?,
                 gapless: row.get("gapless")?,
                 dsp: DspState {
                     comp: ModuleState {
                         enabled: row.get("comp_enabled")?,
                         settings: CompSettings {
-                            threshold_db: row.get("comp_threshold_db")?,
-                            ratio: row.get("comp_ratio")?,
-                            attack_ms: row.get("comp_attack_ms")?,
-                            release_ms: row.get("comp_release_ms")?,
+                            threshold_db: finite(
+                                "comp_threshold_db",
+                                defaults.dsp.comp.settings.threshold_db,
+                            )?,
+                            ratio: finite("comp_ratio", defaults.dsp.comp.settings.ratio)?,
+                            attack_ms: finite(
+                                "comp_attack_ms",
+                                defaults.dsp.comp.settings.attack_ms,
+                            )?,
+                            release_ms: finite(
+                                "comp_release_ms",
+                                defaults.dsp.comp.settings.release_ms,
+                            )?,
                         },
                     },
                     limiter: ModuleState {
                         enabled: row.get("limiter_enabled")?,
                         settings: LimiterSettings {
-                            ceiling_db: row.get("limiter_ceiling_db")?,
+                            ceiling_db: finite(
+                                "limiter_ceiling_db",
+                                defaults.dsp.limiter.settings.ceiling_db,
+                            )?,
                         },
                     },
                     leveler: ModuleState {
                         enabled: row.get("leveler_enabled")?,
                         settings: LevelerSettings {
-                            target_peak: row.get("leveler_target_peak")?,
+                            target_peak: finite(
+                                "leveler_target_peak",
+                                defaults.dsp.leveler.settings.target_peak,
+                            )?,
                             gausssize: row.get("leveler_gausssize")?,
                         },
                     },

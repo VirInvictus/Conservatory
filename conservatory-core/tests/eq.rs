@@ -211,3 +211,17 @@ async fn peq_bands_round_trip_and_validate() {
 
     worker.shutdown_ack().await.unwrap();
 }
+
+#[tokio::test]
+async fn graphic_eq_rejects_nonfinite_state_and_presets() {
+    let (_dir, worker, pool) = fresh();
+    let mut eq = EqState::flat();
+    eq.bands[0] = f64::NAN;
+    assert!(worker.set_eq_state(eq.clone()).await.is_err());
+    assert!(worker.save_eq_preset("Bad".into(), eq.bands).await.is_err());
+    let conn = pool.open().unwrap();
+    assert_eq!(get_eq_state(&conn).unwrap(), EqState::flat());
+    assert!(get_eq_preset(&conn, "Bad").unwrap().is_none());
+    assert_eq!(EqState::parse_bands("NaN,inf,3.0")[..3], [0.0, 0.0, 3.0]);
+    worker.shutdown_ack().await.unwrap();
+}

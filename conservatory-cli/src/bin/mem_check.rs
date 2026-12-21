@@ -28,6 +28,7 @@
 //! reported peak is misleading.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use conservatory_core::db::FacetField;
 use conservatory_core::db::fixtures::{self, FixtureScale};
@@ -35,7 +36,7 @@ use conservatory_core::db::{ReadPool, facet_rows, facet_tracks, spawn_worker};
 
 const IDLE_BUDGET_MB: u64 = 200;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // The GUI's runtime shape (one worker thread shared with everything).
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -44,11 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async_main())
 }
 
-async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
-    // The DB goes into a tempdir, never the user's XDG state. Best-effort
-    // cleanup on exit; not critical if it lingers on crash.
-    let tmp = make_tempdir()?;
-    let db = tmp.join("memcheck.db");
+async fn async_main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    // Keep the generated DB out of the user's XDG state.
+    let tmp = ScratchDir::new()?;
+    let db = tmp.0.join("memcheck.db");
 
     let baseline = read_vm_hwm_mb().unwrap_or(0);
     println!("== conservatory memory checkpoint ==\ncorpus: FixtureScale::Gate (50,000 tracks)");
@@ -110,47 +110,63 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     worker.shutdown_ack().await?;
-    let _ = std::fs::remove_dir_all(&tmp);
 
     println!("== results ==");
-    let mut failed = false;
     // The §13 idle budget is the app number (GTK floor included); the
     // core-only harness failing at it means the data path alone blows the
     // whole envelope, which is exactly the regression this bin exists to catch.
-    if post_load_rss > IDLE_BUDGET_MB {
+    let failed = post_load_rss > IDLE_BUDGET_MB;
+    if failed {
         eprintln!(
             "FAIL: warm-load RSS {} MB exceeds the spec §13 idle budget of {} MB",
             post_load_rss, IDLE_BUDGET_MB
         );
-        failed = true;
     } else {
         println!(
             "PASS: warm-load RSS {} MB under the {} MB idle budget (core-side share; the app gate adds the GTK floor)",
             post_load_rss, IDLE_BUDGET_MB
         );
     }
-    if post_load_rss as i64 - post_drop_rss as i64 > leaf_len as i64 / 1000 + 8 {
+    if leaf_drop_looks_leaky(post_gen_rss, post_load_rss, post_drop_rss) {
         eprintln!(
             "WARN: dropping the leaf released little ({} MB); the browse model may be leaking",
             post_load_rss as i64 - post_drop_rss as i64
         );
     }
 
-    if failed {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
-fn make_tempdir() -> std::io::Result<PathBuf> {
-    let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!("conservatory-memcheck-{}-{}", pid, ts));
-    std::fs::create_dir_all(&base)?;
-    Ok(base)
+fn leaf_drop_looks_leaky(pre_load: u64, post_load: u64, post_drop: u64) -> bool {
+    let growth = post_load.saturating_sub(pre_load);
+    let released = post_load.saturating_sub(post_drop);
+    // Ignore small RSS changes and allow some pages to stay in the allocator.
+    pre_load != 0 && post_drop != 0 && growth >= 8 && released < growth / 2
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> std::io::Result<Self> {
+        let pid = std::process::id();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("conservatory-memcheck-{pid}-{ts}"));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn read_vm_hwm_mb() -> Option<u64> {
@@ -176,4 +192,32 @@ fn read_proc_status_kb(field: &str) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warns_when_the_drop_releases_little_of_the_growth() {
+        assert!(leaf_drop_looks_leaky(20, 40, 38));
+        assert!(!leaf_drop_looks_leaky(20, 40, 25));
+        assert!(!leaf_drop_looks_leaky(20, 24, 24));
+        assert!(!leaf_drop_looks_leaky(0, 40, 38));
+        assert!(!leaf_drop_looks_leaky(20, 40, 0));
+    }
+
+    #[test]
+    fn scratch_directory_is_removed_on_error() {
+        let mut path = PathBuf::new();
+        let result: std::io::Result<()> = (|| {
+            let scratch = ScratchDir::new()?;
+            path = scratch.0.clone();
+            std::fs::write(path.join("memcheck.db"), b"fixture")?;
+            Err(std::io::Error::other("fixture error"))
+        })();
+
+        assert_eq!(result.unwrap_err().to_string(), "fixture error");
+        assert!(!path.exists());
+    }
 }

@@ -1,5 +1,11 @@
 # Patch Notes
 
+## v0.10.9: make write-back and diagnostics reliable (2026-12-20)
+
+- Large embedded-tag write-back jobs load credits one track batch at a time, keeping SQLite queries within the bind limit. (#27)
+- The memory harness warns when dropping the browse model releases little of its measured RSS growth. Its temporary library is cleaned up on error. (#39)
+- Waveform cache filenames stay stable across Rust versions. Existing waveforms are regenerated on first use under the new keys. Lyrics, EQ, DSP, and audiobook series edits reject non-finite values. (#48)
+
 ## v0.10.8: make CLI previews read-only and restore playback parity (2026-12-11)
 
 - CLI metadata previews render proposed paths without editing SQLite or

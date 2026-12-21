@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.8"
+version = "0.10.9"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -81,7 +81,6 @@ regex = "1.11"
 # Lattice `_norm_key` port). Pure-Rust, no transitive weight.
 unicode-normalization = "0.1.25"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-url = "2.5"
 anyhow = "1.0"
 thiserror = "2.0"
 
@@ -91,9 +90,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # CLI
 clap = { version = "4.5", features = ["derive"] }
-
-# HTTP types (transitive via reqwest; explicit because FetchOutcome surfaces Bytes)
-bytes = "1.7"
 
 # Test infrastructure
 tempfile = "3.14"

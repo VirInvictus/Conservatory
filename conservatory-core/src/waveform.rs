@@ -16,9 +16,11 @@
 //! path+mtime staleness model). Covers stay glib-free here (core is
 //! CLI-testable); the dir is resolved by hand exactly like `config_path`.
 
-use std::hash::{Hash, Hasher};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use md5::{Digest, Md5};
 
 use crate::errors::{Error, Result};
 
@@ -155,12 +157,14 @@ pub fn cache_dir() -> PathBuf {
 /// mtime and the format version so an edited file or a format bump misses the
 /// stale entry. A hash keeps the name filesystem-safe and fixed-length.
 fn cache_key(abs_path: &Path, buckets: usize, mtime_ns: u128) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    abs_path.hash(&mut h);
-    buckets.hash(&mut h);
-    mtime_ns.hash(&mut h);
-    CACHE_VERSION.hash(&mut h);
-    format!("{:016x}.cwv", h.finish())
+    // Stable filename key: Unix path bytes, then fixed-width little-endian
+    // bucket count, nanosecond mtime, and format version.
+    let mut hash = Md5::new();
+    hash.update(abs_path.as_os_str().as_bytes());
+    hash.update((buckets as u64).to_le_bytes());
+    hash.update(mtime_ns.to_le_bytes());
+    hash.update(CACHE_VERSION.to_le_bytes());
+    format!("{:x}.cwv", hash.finalize())
 }
 
 /// The file mtime in nanoseconds since the epoch (0 if unavailable), the
@@ -338,6 +342,14 @@ mod tests {
         let mut wrong_ver = encode(&bucketize(&[1.0], 1));
         wrong_ver[4] = 0xFF; // corrupt the version field
         assert!(decode_cache(&wrong_ver).is_none());
+    }
+
+    #[test]
+    fn cache_key_has_a_fixed_encoding() {
+        assert_eq!(
+            cache_key(Path::new("/music/a.flac"), 1500, 100),
+            "d6d1316eec06a93a6cc27f13579b73ab.cwv"
+        );
     }
 
     #[test]

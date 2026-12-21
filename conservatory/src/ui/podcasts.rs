@@ -98,7 +98,7 @@ struct Inner {
     /// Per-show settings affordance, visible only for a show source.
     settings_btn: gtk::Button,
     /// The episode right-click menu (Phase 16a), parented to the episode list.
-    menu: gtk::PopoverMenu,
+    menu: crate::ui::TabContextMenu,
     // --- Subscription lifecycle (16.5c) ---
     /// Shared HTTP fetcher for subscribe / refresh. `None` when the client
     /// failed to build; the browse stays usable offline.
@@ -417,15 +417,17 @@ impl Inner {
             self.selection.select_item(pos, true);
         }
         self.show_detail(self.selected().as_ref());
-        if let Some(parent) = self.menu.parent() {
+        let Some(menu) = self.menu.borrow().clone() else {
+            return;
+        };
+        if let Some(parent) = menu.parent() {
             let (cx, cy) = cell
                 .compute_point(&parent, &gtk::graphene::Point::new(x as f32, y as f32))
                 .map(|p| (p.x() as i32, p.y() as i32))
                 .unwrap_or((x as i32, y as i32));
-            self.menu
-                .set_pointing_to(Some(&gtk::gdk::Rectangle::new(cx, cy, 1, 1)));
+            menu.set_pointing_to(Some(&gtk::gdk::Rectangle::new(cx, cy, 1, 1)));
         }
-        self.menu.popup();
+        menu.popup();
     }
 
     /// Open the per-show settings dialog for `show_id` (Phase 6b-ii-c-3-c;
@@ -1348,21 +1350,7 @@ pub fn build_podcasts_view(
         let show = gio::Menu::new();
         show.append(Some("Show Settings\u{2026}"), Some("episode.settings"));
         menu.append_section(None, &show);
-        let popover = gtk::PopoverMenu::from_model(Some(&menu));
-        popover.set_parent(&column_view);
-        column_view.connect_destroy({
-            let menu = popover.downgrade();
-            move |_| {
-                if let Some(menu) = menu.upgrade()
-                    && menu.parent().is_some()
-                {
-                    menu.unparent();
-                }
-            }
-        });
-        popover.set_has_arrow(false);
-        popover.set_halign(gtk::Align::Start);
-        popover
+        crate::ui::tab_context_menu(&column_view, menu)
     };
     let list_scroll = gtk::ScrolledWindow::builder()
         .child(&column_view)

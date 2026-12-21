@@ -153,3 +153,40 @@ async fn reimport_recovers_edited_descriptive_metadata() {
     assert_eq!(alb.title, "Self Describing");
     worker2.shutdown_ack().await.unwrap();
 }
+
+#[tokio::test]
+async fn writeback_loads_credits_across_sqlite_variable_limit() {
+    use conservatory_core::db::Connection;
+    use conservatory_core::{Credit, CreditRole};
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("writeback.db");
+    let worker = spawn_worker(db.clone()).unwrap();
+    worker.shutdown_ack().await.unwrap();
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (
+             SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 33000
+         )
+         INSERT INTO tracks (id, title, file_path)
+         SELECT n, 'Track', 'track-' || n || '.flac' FROM seq;
+         INSERT INTO artists (id, name, sort_name) VALUES (1, 'Example', 'Example');
+         INSERT INTO track_credits (track_id, artist_id, role)
+         VALUES (1, 1, 'Composer'), (33000, 1, 'Composer');",
+    )
+    .unwrap();
+
+    let ids = (1..=33_000).collect::<Vec<_>>();
+    let rows = writeback_rows(&conn, &ids).unwrap();
+    assert_eq!(rows.len(), ids.len());
+    for track_id in [1, 33_000] {
+        let row = rows.iter().find(|row| row.track_id == track_id).unwrap();
+        assert_eq!(
+            row.credits,
+            [Credit {
+                role: CreditRole::Composer,
+                name: "Example".to_string(),
+            }]
+        );
+    }
+}

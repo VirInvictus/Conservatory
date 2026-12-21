@@ -147,28 +147,26 @@ pub struct MusicProfile {
 /// `replaygain_db` starts at the linear (album / in-order) default; the engine
 /// calls [`MusicProfile::contextual`] to swap it to track gain when shuffling.
 pub fn resolve_music_profile(track: &Track, cfg: &PlaybackConfig) -> MusicProfile {
-    let adjust = |raw: Option<f64>| -> Option<f64> {
-        raw.map(|raw| {
-            let net = raw + cfg.replaygain_preamp;
-            if cfg.replaygain_clip {
-                net.min(0.0)
-            } else {
-                net
-            }
-        })
+    let track_gain = track.replaygain_track.filter(|gain| gain.is_finite());
+    let album_gain = track.replaygain_album.filter(|gain| gain.is_finite());
+    let adjust = |raw: Option<f64>| {
+        raw.map(|raw| raw + cfg.replaygain_preamp)
+            .filter(|net| net.is_finite())
+            .map(|net| {
+                if cfg.replaygain_clip {
+                    net.min(0.0)
+                } else {
+                    net
+                }
+            })
     };
     let (rg_album, rg_track) = match cfg.replaygain {
         ReplayGain::Off => (None, None),
-        // Track mode: only the track-context slot, so context can never lift it to
-        // album gain (contextual falls back to it either way).
-        ReplayGain::Track => (
-            None,
-            adjust(track.replaygain_track.or(track.replaygain_album)),
-        ),
-        // Album mode: both, so shuffle can flip album ↔ track.
+        // Track mode only carries the track-context slot.
+        ReplayGain::Track => (None, adjust(track_gain.or(album_gain))),
         ReplayGain::Album => (
-            adjust(track.replaygain_album.or(track.replaygain_track)),
-            adjust(track.replaygain_track.or(track.replaygain_album)),
+            adjust(album_gain.or(track_gain)),
+            adjust(track_gain.or(album_gain)),
         ),
     };
     let replaygain_db = rg_album.or(rg_track);
@@ -337,6 +335,15 @@ mod tests {
         t.replaygain_track = Some(-6.0);
         let cfg = PlaybackConfig::default(); // album, preamp 0, clip on
         assert_eq!(resolve_music_profile(&t, &cfg).replaygain_db, Some(-7.0));
+    }
+
+    #[test]
+    fn nonfinite_album_gain_falls_back_to_valid_track_gain() {
+        let mut t = track();
+        t.replaygain_album = Some(f64::INFINITY);
+        t.replaygain_track = Some(-6.0);
+        let cfg = PlaybackConfig::default();
+        assert_eq!(resolve_music_profile(&t, &cfg).replaygain_db, Some(-6.0));
     }
 
     #[test]

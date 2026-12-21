@@ -155,12 +155,17 @@ pub fn parse_lrc(raw: &str) -> Vec<SyncedLine> {
 fn parse_timestamp(s: &str) -> Option<f64> {
     let (mins, rest) = s.split_once(':')?;
     let mins: u64 = mins.trim().parse().ok()?;
-    let secs: f64 = match rest.split_once('.') {
+    let unsigned = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let secs = match rest.split_once('.') {
         Some((whole, frac)) => {
-            let whole: u64 = whole.parse().ok()?;
-            // Two digits are centiseconds, three are milliseconds. Anything
-            // else is not a timestamp we understand.
-            let frac_val: f64 = frac.parse().ok()?;
+            let whole = unsigned(whole)?;
+            // Two digits are centiseconds, three are milliseconds.
+            let frac_val = unsigned(frac)? as f64;
             let scale = match frac.len() {
                 2 => 100.0,
                 3 => 1000.0,
@@ -168,7 +173,7 @@ fn parse_timestamp(s: &str) -> Option<f64> {
             };
             whole as f64 + frac_val / scale
         }
-        None => rest.trim().parse().ok()?,
+        None => unsigned(rest.trim())? as f64,
     };
     Some(mins as f64 * 60.0 + secs)
 }
@@ -176,6 +181,13 @@ fn parse_timestamp(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_decimal_and_negative_timestamps() {
+        for timestamp in ["00:NaN", "00:inf", "00:-1", "00:-1.00", "00:1.+1"] {
+            assert_eq!(parse_timestamp(timestamp), None, "{timestamp}");
+        }
+    }
 
     #[test]
     fn parses_basic_timestamped_lines() {

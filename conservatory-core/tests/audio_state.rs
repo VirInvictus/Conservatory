@@ -86,3 +86,31 @@ async fn disabled_module_keeps_its_parameters() {
 
     worker.shutdown_ack().await.unwrap();
 }
+
+#[tokio::test]
+async fn audio_state_rejects_nonfinite_settings_without_changing_stored_values() {
+    let (_dir, worker, pool) = fresh();
+    let original = get_audio_state(&pool.open().unwrap()).unwrap();
+    let mut state = original.clone();
+    state.dsp.comp.settings.ratio = f64::INFINITY;
+
+    assert!(worker.set_audio_state(state).await.is_err());
+    assert_eq!(get_audio_state(&pool.open().unwrap()).unwrap(), original);
+    worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn audio_state_reads_legacy_infinite_settings_with_defaults() {
+    let (dir, worker, pool) = fresh();
+    worker.shutdown_ack().await.unwrap();
+    let writer = conservatory_core::db::Connection::open(dir.path().join("t.db")).unwrap();
+    writer
+        .execute(
+            "UPDATE audio_state SET comp_ratio = ?1, limiter_enabled = 1",
+            [f64::INFINITY],
+        )
+        .unwrap();
+    let state = get_audio_state(&pool.open().unwrap()).unwrap();
+    assert_eq!(state.dsp.comp.settings.ratio, 3.0);
+    assert!(state.dsp.limiter.enabled);
+}

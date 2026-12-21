@@ -167,9 +167,10 @@ pub fn parse_opt_index(s: &str) -> Result<Option<f64>, String> {
     if s.is_empty() {
         return Ok(None);
     }
-    s.parse::<f64>()
-        .map(Some)
-        .map_err(|_| format!("series index must be a number, got {s:?}"))
+    match s.parse::<f64>() {
+        Ok(index) if index.is_finite() => Ok(Some(index)),
+        _ => Err(format!("series index must be a finite number, got {s:?}")),
+    }
 }
 
 /// Parse an optional rating entry (0..=5).
@@ -391,7 +392,9 @@ mod tests {
         assert!(parse_opt_year("nope").is_err());
         assert_eq!(parse_opt_index("").unwrap(), None);
         assert_eq!(parse_opt_index("1.5").unwrap(), Some(1.5));
-        assert!(parse_opt_index("x").is_err());
+        for invalid in ["x", "NaN", "inf", "-inf"] {
+            assert!(parse_opt_index(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(parse_opt_rating("").unwrap(), None);
         assert_eq!(parse_opt_rating("5").unwrap(), Some(5));
         assert!(parse_opt_rating("6").is_err());

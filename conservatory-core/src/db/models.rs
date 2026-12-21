@@ -589,7 +589,11 @@ impl EqState {
     pub fn parse_bands(csv: &str) -> [f64; EQ_BAND_COUNT] {
         let mut bands = [0.0; EQ_BAND_COUNT];
         for (slot, part) in bands.iter_mut().zip(csv.split(',')) {
-            *slot = part.trim().parse().unwrap_or(0.0);
+            if let Ok(gain) = part.trim().parse::<f64>()
+                && gain.is_finite()
+            {
+                *slot = gain;
+            }
         }
         bands
     }

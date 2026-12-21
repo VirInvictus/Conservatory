@@ -1779,6 +1779,27 @@ pub(crate) fn upsert_book_playback(conn: &Connection, playback: &BookPlayback) -
     Ok(())
 }
 
+/// Persist only provided settings. A new row starts with the schema's default
+/// cursor, while subsequent calls preserve the existing position and status.
+pub(crate) fn set_book_playback_overrides(
+    conn: &Connection,
+    book_id: i64,
+    speed: Option<f64>,
+    smart_speed: Option<bool>,
+    voice_boost: Option<bool>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO book_playback (book_id, speed, smart_speed, voice_boost)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(book_id) DO UPDATE SET
+             speed = COALESCE(excluded.speed, book_playback.speed),
+             smart_speed = COALESCE(excluded.smart_speed, book_playback.smart_speed),
+             voice_boost = COALESCE(excluded.voice_boost, book_playback.voice_boost)",
+        params![book_id, speed, smart_speed, voice_boost],
+    )?;
+    Ok(())
+}
+
 /// Persist a book's absolute resume position during playback (spec §6.4): the
 /// engine's insurance-interval / pause / seek write. Clears `finished` (resuming
 /// a finished book un-finishes it) and stamps `last_played`, preserving the

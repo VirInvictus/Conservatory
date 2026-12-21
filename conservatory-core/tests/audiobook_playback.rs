@@ -349,3 +349,48 @@ fn completed_book_writes_one_listening_session() {
 
     runtime.block_on(worker.shutdown_ack()).ok();
 }
+
+#[test]
+fn resuming_a_later_file_stays_paused_and_previous_restarts_the_book() {
+    let (_dir, runtime, root, db) = setup(&FILES_3);
+    let (worker, _pool, book_id, chapters) = three_file_book(&runtime, db, 60.0);
+    let item =
+        player::build_book_item(book_id, &chapters, &root, resolve_episode_profile(None)).unwrap();
+    let player = player::spawn_null(worker.clone(), runtime.handle().clone()).unwrap();
+
+    player.resume(vec![item], 0, 60.0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = player.snapshot();
+        if snap.position >= 60.0 && snap.current_chapter == Some(1) {
+            assert!(
+                snap.paused,
+                "resuming into the second file must stay paused"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resumed segment never loaded"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    player.previous();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = player.snapshot();
+        if snap.position < 1.0 && snap.current_chapter == Some(0) {
+            assert!(snap.paused, "a cross-file restart must stay paused");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the book did not restart at chapter one"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    player.shutdown();
+    runtime.block_on(worker.shutdown_ack()).unwrap();
+}

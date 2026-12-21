@@ -13,6 +13,7 @@
 //! on the worker so the user-visible resume position and play counts are
 //! guaranteed to land before the thread moves on.
 
+use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -140,6 +141,10 @@ struct Engine {
     /// boundary with gapless profiles and no stop-at-boundary armed
     /// ([`should_prefetch`]); every queue mutation resyncs it.
     prefetched: bool,
+    /// Slots that could not play since the last successful EOF or queue edit.
+    failed_slots: HashSet<usize>,
+    /// A load rejected by libmpv before it could emit an EndFile event.
+    load_failed: bool,
     /// The active repeat mode (Phase 17a): consulted at the EOF boundary. `One`
     /// replays the current item; `All` wraps the queue at its end; `Off` stops.
     repeat: Repeat,
@@ -186,6 +191,8 @@ impl Engine {
             book_segment: 0,
             stop_after_current: false,
             prefetched: false,
+            failed_slots: HashSet::new(),
+            load_failed: false,
             repeat: Repeat::Off,
             shuffle: false,
             scrobble: None,
@@ -194,7 +201,12 @@ impl Engine {
 
     fn run(mut self, rx: Receiver<PlayerCommand>) {
         loop {
-            match self.host.pump(PUMP_TIMEOUT) {
+            let event = if std::mem::take(&mut self.load_failed) {
+                HostEvent::Ended(EndReason::Errored)
+            } else {
+                self.host.pump(PUMP_TIMEOUT)
+            };
+            match event {
                 HostEvent::Ended(reason) => self.on_item_ended(reason),
                 HostEvent::Shutdown => break,
                 HostEvent::Idle => {}
@@ -235,6 +247,7 @@ impl Engine {
         // Close an episode session still open at shutdown (a mid-episode quit
         // still records the listening so far).
         self.close_session();
+        self.finalize_scrobble();
     }
 
     /// Sample the active episode session once per loop: accrue real vs audio time
@@ -304,10 +317,9 @@ impl Engine {
                 self.close_session();
                 self.finalize_scrobble();
                 self.queue = items;
+                self.failed_slots.clear();
                 if self.queue.is_empty() {
-                    self.current = None;
-                    self.ended = true;
-                    self.paused = false;
+                    self.end_empty_queue();
                 } else {
                     self.current = Some(start.min(self.queue.len() - 1));
                     self.ended = false;
@@ -320,7 +332,10 @@ impl Engine {
                 }
             }
             PlayerCommand::AppendItems(mut items) => {
-                let was_idle = self.current.is_none();
+                let was_idle = self.current.is_none() || self.ended;
+                if !items.is_empty() {
+                    self.failed_slots.clear();
+                }
                 let first_new = self.queue.len();
                 self.queue.append(&mut items);
                 // Appending to an idle/empty queue starts playing the first new
@@ -338,7 +353,8 @@ impl Engine {
             }
             PlayerCommand::InsertItems { at, mut items } => {
                 if !items.is_empty() {
-                    let was_idle = self.current.is_none();
+                    self.failed_slots.clear();
+                    let was_idle = self.current.is_none() || self.ended;
                     let at = at.min(self.queue.len());
                     let k = items.len();
                     // Splice `items` in at `at`: [0..at) + items + [at..].
@@ -381,19 +397,15 @@ impl Engine {
             PlayerCommand::Next => self.skip_next(),
             PlayerCommand::Previous => self.skip_previous(),
             PlayerCommand::SkipChapter(dir) => self.skip_chapter(dir),
-            PlayerCommand::Seek(secs) => {
-                let target = secs.max(0.0);
-                // Book-absolute for a book: map to the right file + in-file offset
-                // (Phase 7c-ii). This is also the launch-resume path.
-                self.seek_book_absolute(target);
-                // A user seek is a jump, not audio played: exclude its interval
-                // from the time-saved accounting (Phase 6c-ii). This is also the
-                // launch-resume path (the resume offset Seek after SetQueue), so
-                // the jump to the saved position is not counted as covered audio.
-                if let Some(acc) = self.session.as_mut() {
-                    acc.seek(target);
+            PlayerCommand::Seek(secs) => self.seek_to(secs),
+            PlayerCommand::SeekForItem { kind, id, position } => {
+                if !self.ended
+                    && self
+                        .current_item()
+                        .is_some_and(|item| item.kind == kind && item.track_id == id)
+                {
+                    self.seek_to(position);
                 }
-                self.flush(StateEvent::Seek, true);
             }
             PlayerCommand::SetVolume(v) => {
                 self.volume = v.clamp(0, 100);
@@ -402,6 +414,7 @@ impl Engine {
             PlayerCommand::MoveItem { from, to } => {
                 let len = self.queue.len();
                 if from < len {
+                    self.failed_slots.clear();
                     let to = to.min(len - 1);
                     let item = self.queue.remove(from);
                     self.queue.insert(to, item);
@@ -414,6 +427,7 @@ impl Engine {
             }
             PlayerCommand::RemoveItem { index } => {
                 if index < self.queue.len() {
+                    self.failed_slots.clear();
                     self.queue.remove(index);
                     let outcome = remove_current_index(self.current, index, self.queue.len());
                     self.current = outcome.current;
@@ -421,12 +435,10 @@ impl Engine {
                         // Removing the playing item ends its session (the reload
                         // branch closes via `load_current`).
                         self.close_session();
+                        self.finalize_scrobble();
                         self.ended = true;
-                        self.set_paused(false);
-                        // mpv `stop` clears its internal playlist, prefetch
-                        // entry included.
-                        self.prefetched = false;
-                        let _ = self.host.stop();
+                        self.paused = false;
+                        self.stop_host();
                     } else if outcome.reload {
                         // The playing item was removed; play what fell into its slot.
                         self.ended = false;
@@ -441,14 +453,10 @@ impl Engine {
             }
             PlayerCommand::ClearQueue => {
                 self.close_session();
+                self.finalize_scrobble();
                 self.queue.clear();
-                self.current = None;
-                self.ended = true;
-                self.paused = false;
-                // mpv `stop` clears its internal playlist, prefetch entry
-                // included.
-                self.prefetched = false;
-                let _ = self.host.stop();
+                self.failed_slots.clear();
+                self.end_empty_queue();
             }
             PlayerCommand::SetAudioDevice(name) => {
                 if self.host.set_audio_device(&name).is_ok() {
@@ -563,19 +571,16 @@ impl Engine {
                 // (Phase 9d). The playtime so far decides, not reaching the end.
                 self.finalize_scrobble();
             }
-            PlayerCommand::Shutdown => {
-                // A clean shutdown ends the current play: finalize its scrobble
-                // before the loop exits (Phase 9d), so quitting mid-track does not
-                // silently drop a listen that met the threshold.
-                self.finalize_scrobble();
-                return true;
-            }
+            PlayerCommand::Shutdown => return true,
         }
         self.refresh_snapshot();
         false
     }
 
     fn on_item_ended(&mut self, reason: EndReason) {
+        if self.ended || self.current.is_none() {
+            return;
+        }
         match reason {
             // Natural completion: record the completed play per kind, then
             // advance. A track bumps `tracks.play_count`; an episode marks its
@@ -590,6 +595,7 @@ impl Engine {
                     self.refresh_snapshot();
                     return;
                 }
+                self.failed_slots.clear();
                 if let Some((kind, id)) = self.current_item().map(|i| (i.kind, i.track_id)) {
                     match kind {
                         MediaKind::Track => self.block_increment_play_count(id),
@@ -659,7 +665,15 @@ impl Engine {
             // The current item is unplayable: skip it (no play count), don't stall.
             EndReason::Errored => {
                 self.close_session();
-                if self.prefetched {
+                if let Some(slot) = self.current {
+                    self.failed_slots.insert(slot);
+                }
+                if self.failed_slots.len() == self.queue.len() {
+                    self.finalize_scrobble();
+                    self.ended = true;
+                    self.stop_host();
+                    self.flush(StateEvent::Quit, true);
+                } else if self.prefetched {
                     // An errored end still advances mpv into the appended next
                     // entry; same bookkeeping hand-off as the natural EOF.
                     self.advance_into_prefetched();
@@ -815,6 +829,11 @@ impl Engine {
         if self.shuffle && self.queue.len() > 1 {
             let perm = shuffle_order(self.queue.len(), 0, seed_now());
             self.queue = apply_permutation(&self.queue, &perm);
+            self.failed_slots = perm
+                .iter()
+                .enumerate()
+                .filter_map(|(new, old)| self.failed_slots.contains(old).then_some(new))
+                .collect();
             let worker = self.worker.clone();
             self.rt.block_on(async move {
                 let _ = worker.reorder_queue_by_positions(perm).await;
@@ -836,6 +855,7 @@ impl Engine {
             return;
         }
         self.queue = apply_permutation(&self.queue, &perm);
+        self.failed_slots.clear();
         if let Some(c) = self.current {
             self.current = perm.iter().position(|&old| old == c);
         }
@@ -855,6 +875,7 @@ impl Engine {
             self.flush(StateEvent::Seek, false);
         } else {
             self.close_session();
+            self.finalize_scrobble();
             self.ended = true;
             self.set_paused(true);
             self.flush(StateEvent::Quit, true);
@@ -864,19 +885,46 @@ impl Engine {
     /// Manual skip back: restart the current item if we're past the threshold,
     /// else step to the prior item (clamped at the start).
     fn skip_previous(&mut self) {
-        let pos = self.host.time_pos().unwrap_or(0.0);
-        if pos > PREVIOUS_RESTART_THRESHOLD || self.current.is_none_or(|i| i == 0) {
-            let _ = self.host.seek_absolute(0.0);
-            // Restarting is a jump, not rewound audio: exclude it (Phase 6c-ii).
+        let Some(current) = self.current else {
+            return;
+        };
+        if self.ended {
+            self.ended = false;
+            self.failed_slots.clear();
+            self.load_current();
+        } else if self.playhead() > PREVIOUS_RESTART_THRESHOLD || current == 0 {
+            self.seek_book_absolute(0.0);
+            // Restarting is a jump, so it does not count as audio played.
             if let Some(acc) = self.session.as_mut() {
                 acc.seek(0.0);
             }
-        } else if let Some(i) = self.current {
-            self.current = Some(i - 1);
-            self.ended = false;
+        } else {
+            self.current = Some(current - 1);
             self.load_current();
         }
         self.flush(StateEvent::Seek, true);
+    }
+
+    fn seek_to(&mut self, secs: f64) {
+        let target = secs.max(0.0);
+        self.seek_book_absolute(target);
+        if let Some(acc) = self.session.as_mut() {
+            acc.seek(target);
+        }
+        self.flush(StateEvent::Seek, true);
+    }
+
+    fn end_empty_queue(&mut self) {
+        self.current = None;
+        self.ended = true;
+        self.paused = false;
+        self.stop_host();
+    }
+
+    fn stop_host(&mut self) {
+        self.prefetched = false;
+        self.load_failed = false;
+        let _ = self.host.stop();
     }
 
     /// Skip to the neighbouring chapter of the current item (Phase 6c-iii-b): an
@@ -933,8 +981,12 @@ impl Engine {
         let episode_id = item.track_id;
         let streaming = item.streaming;
         tracing::debug!(?kind, streaming, source = %path, index = ?self.current, "player: loading item");
+        self.load_failed = false;
         if let Err(e) = self.host.load(&path, &profile) {
             tracing::warn!(error = %e, path, "player: load failed");
+            self.stop_host();
+            self.load_failed = true;
+            return;
         }
         let _ = self.host.set_volume(self.volume);
         // Sync mpv's pause state to "playing". load() (loadfile) inherits mpv's
@@ -1008,12 +1060,15 @@ impl Engine {
         let path = seg.file.to_string_lossy().into_owned();
         let profile = item.profile;
         tracing::debug!(segment = idx, source = %path, "player: loading book file");
+        self.load_failed = false;
         if let Err(e) = self.host.load(&path, &profile) {
             tracing::warn!(error = %e, path, "player: book file load failed");
+            self.stop_host();
+            self.load_failed = true;
+            return;
         }
         let _ = self.host.set_volume(self.volume);
-        let _ = self.host.set_paused(false);
-        self.paused = false;
+        let _ = self.host.set_paused(self.paused);
     }
 
     /// Close the active episode session, if any, appending one append-only
@@ -1549,6 +1604,112 @@ mod tests {
             chapters: Vec::new().into(),
             segments: Vec::new().into(),
         }
+    }
+
+    #[test]
+    fn ending_queue_commands_finalize_eligible_scrobbles() {
+        use crate::db::fixtures::{self, FixtureScale};
+        use crate::db::{ReadPool, pending_scrobbles};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let worker = {
+            let _enter = rt.enter();
+            crate::db::spawn_worker(db.clone()).unwrap()
+        };
+        rt.block_on(fixtures::generate(&worker, FixtureScale::Small))
+            .unwrap();
+        let pool = ReadPool::new(db, 1).unwrap();
+        let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
+        let mut engine = Engine::new(
+            MpvHost::new_null().unwrap(),
+            worker.clone(),
+            rt.handle().clone(),
+            snapshot,
+        );
+        engine.scrobble = Some(ScrobbleService::ListenBrainz);
+        let commands = [
+            PlayerCommand::ClearQueue,
+            PlayerCommand::RemoveItem { index: 0 },
+            PlayerCommand::Next,
+        ];
+        for (index, command) in commands.into_iter().enumerate() {
+            let started = index as i64 + 1;
+            engine.current = Some(0);
+            engine.ended = false;
+            engine.queue = vec![item(MediaKind::Track, false)];
+            let mut progress = ScrobbleProgress::new(MediaKind::Track, 1, started, 80.0);
+            progress.tick(41.0);
+            engine.scrobble_progress = Some(progress);
+            engine.handle_command(command);
+            assert!(engine.ended);
+            assert!(
+                engine.scrobble_progress.is_none(),
+                "scrobble for command {index}"
+            );
+        }
+
+        engine.ended = false;
+        let mut progress = ScrobbleProgress::new(MediaKind::Track, 1, 4, 80.0);
+        progress.tick(41.0);
+        engine.scrobble_progress = Some(progress);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        engine.run(rx);
+
+        let rows = pending_scrobbles(&pool.open().unwrap(), i64::MAX, 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.listened_at).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        rt.block_on(worker.shutdown_ack()).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_queue_with_empty_stops_the_host_and_clears_prefetch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = {
+            let _enter = rt.enter();
+            crate::db::spawn_worker(dir.path().join("library.db")).unwrap()
+        };
+        let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
+        let mut engine = Engine::new(
+            MpvHost::new_null().unwrap(),
+            worker.clone(),
+            rt.handle().clone(),
+            snapshot,
+        );
+        let mut track = item(MediaKind::Track, true);
+        track.album_id = Some(1);
+        track.source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/sample.mp3");
+        engine.handle_command(PlayerCommand::SetQueue {
+            items: vec![track.clone(), track],
+            start: 0,
+            paused: true,
+        });
+        assert!(engine.prefetched);
+        assert_eq!(engine.host.playlist_count(), Some(2));
+
+        engine.handle_command(PlayerCommand::SetQueue {
+            items: vec![],
+            start: 0,
+            paused: false,
+        });
+        assert!(!engine.prefetched);
+        assert_eq!(engine.host.playlist_count(), Some(0));
+        assert!(engine.ended && engine.current_item().is_none());
+        rt.block_on(worker.shutdown_ack()).unwrap();
     }
 
     #[test]

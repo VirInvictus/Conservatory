@@ -640,6 +640,15 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<()>>,
     },
 
+    /// Set provided settings independently of the resume cursor.
+    SetBookPlaybackOverrides {
+        book_id: i64,
+        speed: Option<f64>,
+        smart_speed: Option<bool>,
+        voice_boost: Option<bool>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+
     /// Persist a book's absolute resume position during playback.
     SetBookPosition {
         book_id: i64,
@@ -799,6 +808,7 @@ impl Command {
             Self::LinkBookNarrator { .. } => "link_book_narrator",
             Self::ReplaceBookChapters { .. } => "replace_book_chapters",
             Self::UpsertBookPlayback { .. } => "upsert_book_playback",
+            Self::SetBookPlaybackOverrides { .. } => "set_book_playback_overrides",
             Self::SetBookPosition { .. } => "set_book_position",
             Self::CompleteBook { .. } => "complete_book",
             Self::SetBookCoverPath { .. } => "set_book_cover_path",

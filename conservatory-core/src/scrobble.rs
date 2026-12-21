@@ -25,7 +25,8 @@ use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
 use crate::db::models::PendingScrobble;
-use crate::db::{ReadPool, WorkerHandle, pending_scrobbles};
+use crate::db::reads::ready_scrobbles;
+use crate::db::{ReadPool, WorkerHandle};
 use crate::errors::Result;
 
 /// The version string stamped into a submission's `submission_client_version`.
@@ -224,9 +225,11 @@ impl ListenBrainzClient {
             .send()
             .await
             .map_err(|e| SubmitError::Transient(e.to_string()))?;
-        if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) {
             return Ok(None);
         }
+        classify_status(status)?;
         let body: Value = resp
             .json()
             .await
@@ -649,14 +652,11 @@ pub async fn drain_ready<S: ListenSubmitter>(
 ) -> Result<DrainReport> {
     let ready = {
         let conn = pool.open()?;
-        pending_scrobbles(&conn, now, limit)?
+        ready_scrobbles(&conn, Some(service.as_str()), now, limit)?
     };
 
     let mut report = DrainReport::default();
     for row in ready {
-        if ScrobbleService::parse(&row.service) != service {
-            continue; // a different service's listen; not ours to submit.
-        }
         match submitter.submit(&listen_of(&row)).await {
             Ok(()) => {
                 worker.delete_scrobble(row.id).await?;

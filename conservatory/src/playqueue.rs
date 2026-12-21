@@ -97,7 +97,7 @@ pub struct EpisodeSource {
 pub fn build_episode_queue(
     ordered: &[EpisodeSource],
     activated: usize,
-    root: &Path,
+    root: Option<&Path>,
     settings: &HashMap<i64, ShowSettings>,
 ) -> (Vec<PlayableItem>, usize) {
     let activated_id = ordered.get(activated).map(|e| e.id);
@@ -105,8 +105,10 @@ pub fn build_episode_queue(
     let items: Vec<PlayableItem> = ordered
         .iter()
         .filter_map(|e| {
-            let (source, streaming) = match (&e.audio_path, &e.audio_url) {
-                (Some(path), _) => (root.join(path), false),
+            let path = e.audio_path.as_deref().filter(|path| !path.is_empty());
+            let url = e.audio_url.as_deref().filter(|url| !url.is_empty());
+            let (source, streaming) = match (root.zip(path), url) {
+                (Some((root, path)), _) => (root.join(path), false),
                 (None, Some(url)) => (std::path::PathBuf::from(url), true),
                 (None, None) => return None,
             };
@@ -717,7 +719,7 @@ mod tests {
                 audio_url: None,
             },
         ];
-        let (items, start) = build_episode_queue(&episodes, 1, root, &HashMap::new());
+        let (items, start) = build_episode_queue(&episodes, 1, Some(root), &HashMap::new());
         assert_eq!(items.len(), 2, "the source-less episode is skipped");
         assert_eq!(
             items[0].source,
@@ -728,6 +730,16 @@ mod tests {
         // Default speed without settings.
         assert_eq!(items[0].profile.speed, 1.0);
         assert_eq!(start, 1, "activated episode id 2 is item index 1");
+        let (without_root, start) = build_episode_queue(&episodes, 0, None, &HashMap::new());
+        assert_eq!(
+            without_root
+                .iter()
+                .map(|item| item.track_id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(without_root.iter().all(|item| item.streaming));
+        assert_eq!(start, 0);
     }
 
     #[cfg(feature = "podcasts")]
@@ -740,7 +752,7 @@ mod tests {
             audio_url: Some("https://cdn/a.mp3".to_string()),
         }];
         let settings = HashMap::from([(100, show_settings(100, 2.0))]);
-        let (items, _) = build_episode_queue(&episodes, 0, Path::new("/lib"), &settings);
+        let (items, _) = build_episode_queue(&episodes, 0, Some(Path::new("/lib")), &settings);
         assert_eq!(items[0].profile.speed, 2.0);
     }
 }

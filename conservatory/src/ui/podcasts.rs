@@ -309,7 +309,7 @@ impl Inner {
     /// play on one must not dump the entire list into the queue. The Queue is
     /// built deliberately, via triage or Ctrl+Enter (`append_selected`).
     fn play_from(&self, activated: u32) {
-        let (Some(player), Some(root)) = (self.player.as_ref(), self.root.as_ref()) else {
+        let Some(player) = self.player.as_ref() else {
             return;
         };
         // Positions come from the view, so resolve through the selection model
@@ -324,16 +324,26 @@ impl Inner {
             audio_url: row.audio_url(),
         };
         let settings = self.show_settings_for(std::slice::from_ref(&source));
-        log_worker_err(
-            self.rt
-                .block_on(self.worker.replace_queue_with_episodes(vec![source.id])),
+        let (mut items, start) = build_episode_queue(
+            std::slice::from_ref(&source),
+            0,
+            self.root.as_deref(),
+            &settings,
         );
-        let (mut items, start) =
-            build_episode_queue(std::slice::from_ref(&source), 0, root, &settings);
-        attach_episode_chapters(&mut items, &self.pool);
-        if !items.is_empty() {
-            player.play_queue(items, start);
+        if items.is_empty() {
+            return;
         }
+        attach_episode_chapters(&mut items, &self.pool);
+        let ids = items.iter().map(|item| item.track_id).collect();
+        let result = self
+            .rt
+            .block_on(self.worker.replace_queue_with_episodes(ids));
+        if result.is_err() {
+            log_worker_err(result);
+            return;
+        }
+        player.play_queue(items, start);
+        let _ = self.title.activate_action("win.reload-queue", None);
     }
 
     /// Batch-read the per-show overrides for the shows in `sources` (Phase
@@ -353,15 +363,13 @@ impl Inner {
     /// Append the selection to the queue tail (Ctrl+Enter / `Q`; a batch since
     /// 16.5d, in view order).
     fn append_selected(&self) {
-        let (Some(player), Some(root)) = (self.player.as_ref(), self.root.as_ref()) else {
+        let Some(player) = self.player.as_ref() else {
             return;
         };
         let rows = self.selected_rows();
         if rows.is_empty() {
             return;
         }
-        let ids: Vec<i64> = rows.iter().map(|r| r.id()).collect();
-        log_worker_err(self.rt.block_on(self.worker.enqueue_episodes(ids)));
         let sources: Vec<EpisodeSource> = rows
             .iter()
             .map(|row| EpisodeSource {
@@ -372,13 +380,22 @@ impl Inner {
             })
             .collect();
         let settings = self.show_settings_for(&sources);
-        let (mut items, _) = build_episode_queue(&sources, 0, root, &settings);
-        attach_episode_chapters(&mut items, &self.pool);
-        if !items.is_empty() {
-            player.append(items);
+        let (mut items, _) = build_episode_queue(&sources, 0, self.root.as_deref(), &settings);
+        if items.is_empty() {
+            return;
         }
-        if rows.len() > 1 {
-            self.toast(&format!("Queued {} episodes", rows.len()));
+        attach_episode_chapters(&mut items, &self.pool);
+        let count = items.len();
+        let ids = items.iter().map(|item| item.track_id).collect();
+        let result = self.rt.block_on(self.worker.enqueue_episodes(ids));
+        if result.is_err() {
+            log_worker_err(result);
+            return;
+        }
+        player.append(items);
+        let _ = self.title.activate_action("win.reload-queue", None);
+        if count > 1 {
+            self.toast(&format!("Queued {count} episodes"));
         }
         self.reload();
     }
@@ -894,20 +911,31 @@ impl Inner {
                 }
                 map.insert(id, 0.0);
             }
-            let episode = self
-                .pool
-                .open()
-                .ok()
-                .and_then(|conn| conservatory_core::db::get_episode(&conn, id).ok().flatten());
-            let Some(episode) = episode else {
-                self.downloads.lock().expect("downloads lock").remove(&id);
-                continue;
-            };
+            let pool = self.pool.clone();
             let client = fetcher.client();
             let worker = self.worker.clone();
             let map = self.downloads.clone();
             let task_root = root.clone();
             let handle = self.rt.spawn(async move {
+                let (episode, show) = {
+                    let conn = pool.open()?;
+                    let episode =
+                        conservatory_core::db::get_episode(&conn, id)?.ok_or_else(|| {
+                            conservatory_podcasts::FetchError::Download(format!("no episode {id}"))
+                        })?;
+                    let show = get_show(&conn, episode.show_id)?;
+                    (episode, show)
+                };
+                let credentials = if show
+                    .as_ref()
+                    .is_some_and(|s| s.auth_user.is_some() && s.auth_pass_ref.is_some())
+                {
+                    conservatory_podcasts::CredentialStore::secret_service()
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 let progress: conservatory_podcasts::ProgressFn = {
                     let map = map.clone();
                     Arc::new(move |written, expected| {
@@ -920,12 +948,13 @@ impl Inner {
                         }
                     })
                 };
-                conservatory_podcasts::download_episode_with_progress(
+                conservatory_podcasts::download_subscribed_episode(
                     &client,
                     &worker,
                     &task_root,
                     &episode,
-                    None,
+                    show.as_ref(),
+                    credentials.as_ref(),
                     Some(progress),
                 )
                 .await
@@ -1321,6 +1350,16 @@ pub fn build_podcasts_view(
         menu.append_section(None, &show);
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
         popover.set_parent(&column_view);
+        column_view.connect_destroy({
+            let menu = popover.downgrade();
+            move |_| {
+                if let Some(menu) = menu.upgrade()
+                    && menu.parent().is_some()
+                {
+                    menu.unparent();
+                }
+            }
+        });
         popover.set_has_arrow(false);
         popover.set_halign(gtk::Align::Start);
         popover

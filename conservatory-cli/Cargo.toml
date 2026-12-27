@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+default-run = "conservatory-cli"
 
 [[bin]]
 name = "conservatory-cli"
@@ -18,9 +19,6 @@ default = ["podcasts", "audiobooks"]
 podcasts = ["dep:conservatory-podcasts"]
 audiobooks = ["dep:conservatory-audiobooks"]
 
-# Phase 1a ships the `debug-roundtrip` verb (the worker/pool usable artifact).
-# The real verbs (import, organize, search, tag, queue, podcast, stats) land at
-# Phase 2+ (spec §9).
 [dependencies]
 conservatory-core = { path = "../conservatory-core" }
 vir-search = { git = "https://github.com/VirInvictus/vir-search.git" }
@@ -30,11 +28,11 @@ conservatory-audiobooks = { path = "../conservatory-audiobooks", optional = true
 clap = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
 # v0.0.38: a tracing subscriber so the worker / fetch / refresh tracing calls
 # surface under RUST_LOG (the headless diagnostics surface).
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }

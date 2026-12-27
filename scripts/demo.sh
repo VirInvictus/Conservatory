@@ -113,7 +113,7 @@ if [ "${CONSERVATORY_DEMO_NO_GUI:-0}" = "1" ]; then
   echo "demo: CONSERVATORY_DEMO_NO_GUI set; previewing headless, skipping the window."
   echo
   echo "=== facets (the browse panes) ==="
-  "$CLI" debug-facets "$DB"
+  "$CLI" debug facets "$DB"
   echo
   echo "=== filter-bar grammar (spec §3.4; the engine behind the GUI filter bar) ==="
   for q in 'genre:ambient' 'format:mp3' 'duration:>240 sort:-duration'; do

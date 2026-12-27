@@ -3,17 +3,19 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use conservatory_core::db::{ReadPool, spawn_worker, track_render_rows};
+use conservatory_core::db::{ReadPool, get_album, spawn_worker, track_render_rows};
 use conservatory_core::mover::{MoveKind, MoveMode, journal, organize_ops};
 use conservatory_core::{mover, resync_album_covers};
+use serde_json::json;
 
 use crate::args::Format;
+use crate::format::{print_json, tsv_path};
 use crate::{block_on, now_secs};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn organize(
     db: PathBuf,
-    root: PathBuf,
+    root: Option<PathBuf>,
     apply: bool,
     copy: bool,
     undo: Option<i64>,
@@ -29,7 +31,7 @@ pub(crate) fn organize(
 #[allow(clippy::too_many_arguments)]
 async fn run_organize(
     db: PathBuf,
-    root: PathBuf,
+    root: Option<PathBuf>,
     apply: bool,
     copy: bool,
     undo: Option<i64>,
@@ -51,23 +53,18 @@ async fn run_organize(
         };
         match format {
             Format::Json => {
-                let rows: Vec<String> = summaries
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{{\"id\":{},\"kind\":\"{}\",\"mode\":\"{}\",\"state\":\"{}\",\
-                             \"ops_done\":{},\"ops_total\":{},\"created_at\":{}}}",
-                            s.job.id,
-                            s.job.kind,
-                            s.job.mode,
-                            s.job.state.as_str(),
-                            s.ops_done,
-                            s.ops_total,
-                            s.job.created_at
-                        )
+                let rows = summaries.iter().map(|s| {
+                    json!({
+                        "id": s.job.id,
+                        "kind": s.job.kind.to_string(),
+                        "mode": s.job.mode.to_string(),
+                        "state": s.job.state.as_str(),
+                        "ops_done": s.ops_done,
+                        "ops_total": s.ops_total,
+                        "created_at": s.job.created_at,
                     })
-                    .collect();
-                println!("[{}]", rows.join(","));
+                });
+                print_json(&rows.collect());
             }
             Format::Tsv => {
                 for s in &summaries {
@@ -103,6 +100,23 @@ async fn run_organize(
         return Ok(());
     }
 
+    if let (Some(job_id), Some(worker)) = (cancel_job, &worker) {
+        mover::cancel(worker, &pool, job_id)
+            .await
+            .with_context(|| format!("cancelling job {job_id}"))?;
+        match format {
+            Format::Json => print_json(&json!({ "cancelled": job_id })),
+            Format::Tsv => println!("cancelled\n{job_id}"),
+            Format::Human => println!(
+                "cancelled job {job_id} (marked failed; recovery will no longer retry it; \
+                 `organize --undo {job_id}` can still revert its applied operations)"
+            ),
+        }
+        worker.shutdown_ack().await.context("shutdown ack")?;
+        return Ok(());
+    }
+
+    let root = root.context("a library root is required")?;
     let Some(worker) = worker else {
         let conn = pool.open().context("opening pool connection")?;
         let jobs = journal::in_progress_jobs(&conn).context("checking interrupted jobs")?;
@@ -119,15 +133,14 @@ async fn run_organize(
         );
         let preview = mover::plan(ops);
         match format {
-            Format::Json => println!(
-                "{{\"to_move\":{},\"in_place\":{},\"conflicts\":{}}}",
-                preview.ops.len(),
-                preview.skipped,
-                preview.conflicts.len(),
-            ),
+            Format::Json => print_json(&json!({
+                "to_move": preview.ops.len(),
+                "in_place": preview.skipped,
+                "conflicts": preview.conflicts.len(),
+            })),
             Format::Tsv => {
                 for op in &preview.ops {
-                    println!("{}\t{}", op.src.display(), op.dst.display());
+                    println!("{}\t{}", tsv_path(&op.src), tsv_path(&op.dst));
                 }
             }
             Format::Human => {
@@ -148,21 +161,6 @@ async fn run_organize(
         }
         return Ok(());
     };
-
-    if let Some(job_id) = cancel_job {
-        mover::cancel(&worker, &pool, job_id)
-            .await
-            .with_context(|| format!("cancelling job {job_id}"))?;
-        match format {
-            Format::Json => println!("{{\"cancelled\":{job_id}}}"),
-            _ => println!(
-                "cancelled job {job_id} (marked failed; recovery will no longer retry it; \
-                 `organize --undo {job_id}` can still revert its applied operations)"
-            ),
-        }
-        worker.shutdown_ack().await.context("shutdown ack")?;
-        return Ok(());
-    }
 
     let recovered = mover::recover(&worker, &pool).await.context("recovery (a stuck job? `organize --jobs` lists it, `organize --cancel-job <ID>` clears it)")?;
     if recovered > 0 && undo.is_none() {
@@ -190,8 +188,9 @@ async fn run_organize(
             return Err(e).with_context(|| format!("undoing job {job_id}"));
         }
         match format {
-            Format::Json => println!("{{\"undid\":{job_id},\"covers\":{covers}}}"),
-            _ => println!(
+            Format::Json => print_json(&json!({ "undid": job_id, "covers": covers })),
+            Format::Tsv => println!("undid\tcovers\n{job_id}\t{covers}"),
+            Format::Human => println!(
                 "undid job {job_id}{}",
                 if covers > 0 {
                     format!(" ({covers} cover(s) moved)")
@@ -239,9 +238,10 @@ async fn run_organize(
         .context("resyncing covers")?;
     match format {
         Format::Json => {
-            println!("{{\"job_id\":{job_id},\"tracks\":{count},\"covers\":{covers}}}")
+            print_json(&json!({ "job_id": job_id, "tracks": count, "covers": covers }));
         }
-        _ => println!(
+        Format::Tsv => println!("job_id\ttracks\tcovers\n{job_id}\t{count}\t{covers}"),
+        Format::Human => println!(
             "applied job {job_id}: {count} track(s) organized under {}{}",
             root.display(),
             if covers > 0 {
@@ -261,6 +261,13 @@ pub(crate) fn shelf_genre_set(db: PathBuf, album_id: i64, value: String) -> Resu
 }
 
 async fn run_shelf_genre_set(db: PathBuf, album_id: i64, value: String) -> Result<()> {
+    {
+        let pool = ReadPool::new(db.clone(), 1).context("opening read pool")?;
+        let conn = pool.open().context("opening pool connection")?;
+        get_album(&conn, album_id)
+            .context("looking up album")?
+            .with_context(|| format!("no album with id {album_id}"))?;
+    }
     let worker = spawn_worker(db).context("spawning worker")?;
     worker
         .set_album_shelf_genre(album_id, value.clone())

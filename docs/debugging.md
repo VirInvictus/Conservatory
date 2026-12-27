@@ -66,7 +66,7 @@ profile.
 stderr (the §13 facet-change latency budget; no-op without the env var):
 
 ```bash
-conservatory-cli debug-fixture --scale gate /tmp/bench.db   # the 50k corpus
+conservatory-cli debug fixture --scale gate /tmp/bench.db   # the 50k corpus
 CONSERVATORY_BENCH=1 conservatory /tmp/bench.db
 ```
 

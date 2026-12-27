@@ -500,6 +500,7 @@ async fn run_embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) 
             "wrote tags to {written} file(s) ({} already in sync){err_note}",
             rows.len() - written - errors
         );
+        anyhow::ensure!(errors == 0, "{errors} file(s) were not written");
     } else {
         println!(
             "{changed} of {} file(s) would change (dry-run; pass --apply to write){err_note}",

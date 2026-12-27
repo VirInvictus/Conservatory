@@ -26,10 +26,7 @@ use crate::cmd::audiobooks::{
 };
 use crate::cmd::backup::{run_backup, run_restore};
 use crate::cmd::config::config_cmd;
-use crate::cmd::debug::{
-    debug_dsp, debug_facets, debug_fixture, debug_paths, debug_roundtrip, debug_shelf_genre,
-    debug_tags,
-};
+use crate::cmd::debug::debug;
 use crate::cmd::import::{import, run_set_cover};
 use crate::cmd::maint::{run_audit_verb, run_duplicates, run_stats_verb};
 use crate::cmd::organize::{organize, shelf_genre_set};
@@ -48,12 +45,7 @@ fn main() -> Result<()> {
     init_tracing(cli.debug);
     conservatory_core::debug::log_memory("cli-start");
     let result = match cli.command {
-        Some(Command::DebugRoundtrip { db }) => debug_roundtrip(db),
-        Some(Command::DebugFixture { db, scale }) => debug_fixture(db, scale),
-        Some(Command::DebugTags { file }) => debug_tags(file),
-        Some(Command::DebugPaths { db }) => debug_paths(db),
-        Some(Command::DebugDsp { db, track_id }) => debug_dsp(db, track_id),
-        Some(Command::DebugShelfGenre { db }) => debug_shelf_genre(db),
+        Some(Command::Debug { action }) => debug(action),
         Some(Command::Import {
             db,
             source,
@@ -172,7 +164,6 @@ fn main() -> Result<()> {
         Some(Command::Peq { action }) => peq(action),
         Some(Command::Dsp { action }) => dsp(action),
         Some(Command::Output { action }) => output(action),
-        Some(Command::DebugFacets { db }) => debug_facets(db),
         Some(Command::Credits { db, query }) => credits(db, query.as_deref()),
         #[cfg(feature = "audiobooks")]
         Some(Command::Audiobook {

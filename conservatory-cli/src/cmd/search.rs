@@ -11,10 +11,12 @@ use conservatory_core::db::{
 use conservatory_core::search::{
     Field as SearchField, SortKey, State as SearchState, try_translate,
 };
+use serde_json::json;
 use vir_search::parse::parse_with_resolver;
 use vir_search::rank::{blend_relevance, collect_text_terms};
 
 use crate::args::Format;
+use crate::format::{print_json, tsv};
 use crate::select::{DbPerspectiveResolver, resolve_selector, to_item, to_param};
 
 /// The `credits` verb (19b-iii): people credits per selected track, one line
@@ -91,16 +93,16 @@ pub(crate) fn search(db: PathBuf, query: String, format: Format) -> Result<()> {
     order_results(&mut matched, &parsed, &bm);
 
     match format {
-        Format::Json => println!("{{\"matches\":{}}}", matched.len()),
+        Format::Json => print_json(&json!({ "matches": matched.len() })),
         Format::Tsv => {
             println!("id\ttitle\tartist\talbum");
             for r in &matched {
                 println!(
                     "{}\t{}\t{}\t{}",
                     r.track_id,
-                    r.title,
-                    r.artist.as_deref().unwrap_or(""),
-                    r.album.as_deref().unwrap_or("")
+                    tsv(&r.title),
+                    tsv(r.artist.as_deref().unwrap_or("")),
+                    tsv(r.album.as_deref().unwrap_or(""))
                 );
             }
         }

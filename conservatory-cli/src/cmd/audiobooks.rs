@@ -8,11 +8,12 @@ use conservatory_core::db::{ReadPool, spawn_worker};
 use conservatory_core::mover;
 use conservatory_core::mover::MoveMode;
 use conservatory_core::search::{Field as SearchField, SearchItem, SortKey, State as SearchState};
+use serde_json::{Value, json};
 use vir_search::parse::parse;
 
 use crate::args::Format;
 use crate::cmd::play::{parse_sleep_spec, watch_interrupt};
-use crate::format::{json_str, opt};
+use crate::format::{opt, print_json, tsv};
 
 /// Read a folder or single file into a [`conservatory_audiobooks::BookDraft`] and
 /// print it (Phase 7a-ii). The headless artifact for the audiobook reader: no
@@ -114,8 +115,15 @@ pub(crate) async fn run_audiobook_import(
         .context("import")?;
     worker.shutdown_ack().await.context("shutdown ack")?;
 
-    for report in &reports {
-        print_book_import_report(report, format);
+    if format == Format::Json {
+        print_json(&reports.iter().map(book_import_json).collect());
+    } else {
+        if format == Format::Tsv {
+            println!("title\tauthors\tnarrators\tchapters\tfiles\tbook_id\tjob_id\tconflicts");
+        }
+        for report in &reports {
+            print_book_import_report(report, format);
+        }
     }
     let conflicts: usize = reports.iter().map(|r| r.conflicts.len()).sum();
     if conflicts > 0 {
@@ -127,31 +135,28 @@ pub(crate) async fn run_audiobook_import(
     Ok(())
 }
 
+fn book_import_json(r: &conservatory_audiobooks::BookImportReport) -> Value {
+    json!({
+        "title": r.title.as_deref().unwrap_or("(untitled)"),
+        "authors": r.authors,
+        "narrators": r.narrators,
+        "chapters": r.chapters,
+        "files": r.files,
+        "book_id": r.book_id,
+        "job_id": r.job_id,
+        "conflicts": r.conflicts.len(),
+    })
+}
+
 fn print_book_import_report(r: &conservatory_audiobooks::BookImportReport, format: Format) {
     let title = r.title.as_deref().unwrap_or("(untitled)");
     let job = r.job_id.map(|j| j.to_string());
     match format {
-        Format::Json => println!(
-            // json_str, not `{:?}`: Debug escapes control chars as `\u{7}`
-            // (braced, not valid JSON).
-            "{{\"title\":{},\"authors\":{},\"narrators\":{},\"chapters\":{},\"files\":{},\"book_id\":{},\"job_id\":{},\"conflicts\":{}}}",
-            json_str(title),
-            r.authors,
-            r.narrators,
-            r.chapters,
-            r.files,
-            r.book_id
-                .map(|b| b.to_string())
-                .as_deref()
-                .unwrap_or("null"),
-            job.as_deref().unwrap_or("null"),
-            r.conflicts.len(),
-        ),
+        Format::Json => print_json(&book_import_json(r)),
         Format::Tsv => {
-            println!("title\tauthors\tnarrators\tchapters\tfiles\tbook_id\tjob_id\tconflicts");
             println!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                title,
+                tsv(title),
                 r.authors,
                 r.narrators,
                 r.chapters,
@@ -546,10 +551,10 @@ fn print_book_rows(rows: &[conservatory_core::db::BookListRow], format: Format) 
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{pct}%\t{}\t{}",
                     r.id,
-                    r.title,
-                    r.author_display.as_deref().unwrap_or(""),
-                    r.narrator_display.as_deref().unwrap_or(""),
-                    series(r),
+                    tsv(&r.title),
+                    tsv(r.author_display.as_deref().unwrap_or("")),
+                    tsv(r.narrator_display.as_deref().unwrap_or("")),
+                    tsv(&series(r)),
                     r.state().as_str(),
                     dur(r.total_duration),
                     r.starred,
@@ -557,24 +562,19 @@ fn print_book_rows(rows: &[conservatory_core::db::BookListRow], format: Format) 
             }
         }
         Format::Json => {
-            print!("[");
-            for (i, r) in rows.iter().enumerate() {
-                if i > 0 {
-                    print!(",");
-                }
-                print!(
-                    "{{\"id\":{},\"title\":{:?},\"author\":{:?},\"narrator\":{:?},\"series\":{:?},\"state\":{:?},\"progress\":{},\"duration\":{:.1}}}",
-                    r.id,
-                    r.title,
-                    r.author_display.as_deref().unwrap_or(""),
-                    r.narrator_display.as_deref().unwrap_or(""),
-                    series(r),
-                    r.state().as_str(),
-                    progress_pct(r),
-                    r.total_duration,
-                );
-            }
-            println!("]");
+            let rows = rows.iter().map(|r| {
+                json!({
+                    "id": r.id,
+                    "title": r.title,
+                    "author": r.author_display.as_deref().unwrap_or(""),
+                    "narrator": r.narrator_display.as_deref().unwrap_or(""),
+                    "series": series(r),
+                    "state": r.state().as_str(),
+                    "progress": progress_pct(r),
+                    "duration": (r.total_duration * 10.0).round() / 10.0,
+                })
+            });
+            print_json(&rows.collect());
         }
         Format::Human => {
             if rows.is_empty() {

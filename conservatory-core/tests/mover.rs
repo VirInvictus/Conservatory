@@ -1,5 +1,5 @@
 //! Phase 2c integration suite for the file mover. Release-blocking (spec §5.4,
-//! CLAUDE.md): moving the user's files is the headline risk, so the move/undo
+//! AGENTS.md): moving the user's files is the headline risk, so the move/undo
 //! round-trips, crash replay, conflict refusal, and tree↔DB consistency are
 //! verified end to end against real files on disk.
 
@@ -699,5 +699,174 @@ async fn multi_disc_album_lands_folder_at_album_root_not_a_disc() {
         .unwrap();
     assert_eq!(album_row.folder_path, "old");
 
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+/// Swap in a different file at `path` with a new inode.
+fn replace(path: &Path, bytes: &[u8]) {
+    let temp = path.with_extension("replacement");
+    fs::write(&temp, bytes).unwrap();
+    fs::rename(&temp, path).unwrap();
+}
+
+async fn apply_all(
+    fx: &Fixture,
+    album: i64,
+    tracks: &[(i64, String, String)],
+    mode: MoveMode,
+) -> i64 {
+    let ops = tracks
+        .iter()
+        .map(|(id, old, new)| op(&fx.root, *id, album, old, new))
+        .collect();
+    mover::apply(
+        &fx.worker,
+        &fx.pool,
+        MoveKind::Organize,
+        mode,
+        &fx.root,
+        0,
+        ops,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn recovery_refuses_a_foreign_file_of_the_same_length() {
+    // The source vanished and something else sits at the destination. Its
+    // length matches; its identity does not, so the DB must not adopt it.
+    let fx = fixture().await;
+    let (album, tracks) = seed(&fx, 1).await;
+    let (id, old, new) = &tracks[0];
+    let job = fx
+        .worker
+        .create_move_job(
+            MoveKind::Organize,
+            MoveMode::Move,
+            fx.root.to_string_lossy().into_owned(),
+            0,
+            vec![op(&fx.root, *id, album, old, new)],
+        )
+        .await
+        .unwrap();
+    fs::remove_file(fx.root.join(old)).unwrap();
+    stage(&fx.root, new, b"foreign");
+
+    assert!(mover::recover(&fx.worker, &fx.pool).await.is_err());
+    assert_eq!(job_state(&fx, job), JobState::InProgress);
+    assert_eq!(&db_path(&fx, *id), old);
+    assert_eq!(fs::read(fx.root.join(new)).unwrap(), b"foreign");
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_holds_replaced_files_and_reverts_the_rest() {
+    for mode in [MoveMode::Move, MoveMode::Copy] {
+        let fx = fixture().await;
+        let (album, tracks) = seed(&fx, 3).await;
+        let job = apply_all(&fx, album, &tracks, mode).await;
+        let (id, old, new) = &tracks[1];
+        replace(&fx.root.join(new), b"audio-X");
+
+        let err = mover::undo(&fx.worker, &fx.pool, job).await.unwrap_err();
+        let conservatory_core::errors::Error::UndoHeld(held) = &err else {
+            panic!("expected held files, got {err:?}");
+        };
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, fx.root.join(new));
+        assert!(err.to_string().contains(new.as_str()), "{err}");
+
+        // The replacement survives with its DB path; the others went home.
+        assert_eq!(fs::read(fx.root.join(new)).unwrap(), b"audio-X");
+        assert_eq!(&db_path(&fx, *id), new);
+        for (id, old, new) in [&tracks[0], &tracks[2]] {
+            assert!(fx.root.join(old).exists());
+            assert!(!fx.root.join(new).exists());
+            assert_eq!(&db_path(&fx, *id), old);
+        }
+        assert_eq!(job_state(&fx, job), JobState::Completed);
+
+        // With the replacement out of the way the same undo finishes.
+        fs::remove_file(fx.root.join(new)).unwrap();
+        stage(&fx.root, old, b"audio-1");
+        if mode == MoveMode::Copy {
+            mover::undo(&fx.worker, &fx.pool, job).await.unwrap();
+            assert_eq!(job_state(&fx, job), JobState::Undone);
+        }
+        fx.worker.shutdown_ack().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn undo_of_a_copy_accepts_our_own_rewrite_but_not_an_outside_one() {
+    let fx = fixture().await;
+    let (album, tracks) = seed(&fx, 2).await;
+    let job = apply_all(&fx, album, &tracks, MoveMode::Copy).await;
+    let (ours, theirs) = (fx.root.join(&tracks[0].2), fx.root.join(&tracks[1].2));
+    fs::write(&ours, b"tagged by us").unwrap();
+    mover::refresh_identity(&fx.worker, &fx.pool, &ours)
+        .await
+        .unwrap();
+    fs::write(&theirs, b"edited elsewhere").unwrap();
+
+    assert!(mover::undo(&fx.worker, &fx.pool, job).await.is_err());
+    assert!(!ours.exists());
+    assert_eq!(fs::read(&theirs).unwrap(), b"edited elsewhere");
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn jobs_journaled_before_identities_still_undo_without_guessing() {
+    let fx = fixture().await;
+    let (album, tracks) = seed(&fx, 2).await;
+    let job = apply_all(&fx, album, &tracks, MoveMode::Copy).await;
+    let db = rusqlite::Connection::open(fx._dbdir.path().join("library.db")).unwrap();
+    db.execute(
+        "UPDATE move_operations SET file_size = NULL, file_mtime_ns = NULL,
+             file_ino = NULL, file_btime_ns = NULL, file_sha256 = NULL",
+        [],
+    )
+    .unwrap();
+    // One copy still matches its source; the other was edited since.
+    fs::write(fx.root.join(&tracks[1].2), b"audio-Y").unwrap();
+
+    assert!(mover::undo(&fx.worker, &fx.pool, job).await.is_err());
+    assert!(!fx.root.join(&tracks[0].2).exists());
+    assert_eq!(fs::read(fx.root.join(&tracks[1].2)).unwrap(), b"audio-Y");
+    fx.worker.shutdown_ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cross_filesystem_job_records_its_digest_and_undoes() {
+    let fx = fixture().await;
+    let far = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let source = far.path().join("in.flac");
+    fs::write(&source, b"audio-0").unwrap();
+    let (album, tracks) = seed(&fx, 1).await;
+    let mut import = op(&fx.root, tracks[0].0, album, &tracks[0].1, "new/in.flac");
+    import.src = source.clone();
+    let job = mover::apply(
+        &fx.worker,
+        &fx.pool,
+        MoveKind::Import,
+        MoveMode::Move,
+        &fx.root,
+        0,
+        vec![import],
+    )
+    .await
+    .unwrap();
+    assert!(!source.exists());
+
+    use std::os::unix::fs::MetadataExt;
+    let crossed = fs::metadata(far.path()).unwrap().dev() != fs::metadata(&fx.root).unwrap().dev();
+    let row = journal::job_operations(&fx.pool.open().unwrap(), job)
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.identity.unwrap().sha256.is_some(), crossed);
+
+    mover::undo(&fx.worker, &fx.pool, job).await.unwrap();
+    assert_eq!(fs::read(&source).unwrap(), b"audio-0");
     fx.worker.shutdown_ack().await.unwrap();
 }

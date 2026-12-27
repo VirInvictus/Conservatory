@@ -112,10 +112,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 22,
         sql: include_str!("migrations/0022_track_credits.sql"),
     },
+    Migration {
+        version: 23,
+        sql: include_str!("migrations/0023_move_identity.sql"),
+    },
 ];
 
 /// The `user_version` a fully-migrated database reaches.
-pub const CURRENT_VERSION: i32 = 22;
+pub const CURRENT_VERSION: i32 = 23;
 
 /// Apply any unapplied migrations. Idempotent: running this on a
 /// fully-migrated database is a no-op.

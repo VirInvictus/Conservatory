@@ -4263,8 +4263,18 @@ impl ConservatoryWindow {
         };
         let (mut written, mut errors) = (0usize, 0usize);
         for r in &rows {
-            match write_track_tags(&root.join(&r.file_path), &TagWrite::from(r)) {
-                Ok(()) => written += 1,
+            let path = root.join(&r.file_path);
+            match write_track_tags(&path, &TagWrite::from(r)) {
+                Ok(()) => {
+                    written += 1;
+                    // Keep the move journal aware of our own rewrite, so a
+                    // later undo still recognises the file.
+                    if let (Some(rt), Some(worker)) = (imp.runtime.get(), imp.worker.get())
+                        && let Err(e) = rt.block_on(mover::refresh_identity(worker, pool, &path))
+                    {
+                        eprintln!("embed-tags: {}: move journal: {e}", r.file_path);
+                    }
+                }
                 Err(e) => {
                     eprintln!("embed-tags: {}: {e}", r.file_path);
                     errors += 1;

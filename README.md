@@ -225,6 +225,10 @@ I develop on Fedora 44 on a ThinkPad T14s AMD Gen 6, and that is the only enviro
 
 When something misbehaves, run either binary with `--debug` for a verbose diagnostic stream (SQL with timings, file IO, network requests, and memory) on stderr. [`docs/debugging.md`](docs/debugging.md) covers the four channels and how to narrow them with `RUST_LOG`.
 
+## On the site
+
+The [Conservatory entry](https://virinvictus.github.io/codex/conservatory/) in the Vir Invictus software catalogue.
+
 ## License
 
 GPL-3.0-or-later. The license is forced by the GPL libraries the player links, not by a call Conservatory makes: libmpv links a GPL ffmpeg build (the filters the audio chain rides), and librubberband (GPL-2-or-later) where the build carries it. See [`ATTRIBUTIONS.md`](ATTRIBUTIONS.md) for the full chain.

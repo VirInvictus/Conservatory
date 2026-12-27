@@ -56,9 +56,6 @@ pub enum Error {
     #[error("replaygain: {0}")]
     ReplayGain(String),
 
-    #[error("verify: {0}")]
-    Verify(String),
-
     #[error("waveform: {0}")]
     Waveform(String),
 

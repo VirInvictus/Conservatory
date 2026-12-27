@@ -37,6 +37,7 @@ pub mod shelf_genre;
 pub mod stats;
 pub mod tags;
 pub mod verify;
+pub mod verify_run;
 pub mod waveform;
 
 pub use accent::{CoverSource, compute_accent, find_cover_bytes};
@@ -88,7 +89,8 @@ pub use stats::{
 pub use tags::{
     Credit, CreditRole, EmbeddedCover, TagWrite, TrackDraft, read_track, write_track_tags,
 };
-pub use verify::{VerifyVerdict, ffmpeg_available, flac_available, verify_file, verify_files};
+pub use verify::{Decoder, Outcome, VerifyVerdict, check_file, ffmpeg_available, flac_available};
+pub use verify_run::{Evidence, FileReport, VerifyOptions, VerifyReport, verify_selection};
 pub use waveform::{DEFAULT_BUCKETS, WaveformEnvelope, bucketize, compute_envelope, envelope_for};
 
 /// Workspace version, surfaced for the CLI and GUI binaries.

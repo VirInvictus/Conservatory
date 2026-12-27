@@ -2375,9 +2375,15 @@ fn row_to_verify_result(row: &rusqlite::Row) -> rusqlite::Result<VerifyResultRow
         file_path: row.get("file_path")?,
         file_size: row.get("file_size")?,
         file_mtime: row.get("file_mtime")?,
+        file_mtime_ns: row.get("file_mtime_ns")?,
+        file_ctime_ns: row.get("file_ctime_ns")?,
         verdict: verdict.parse().unwrap_or(VerifyVerdict::Suspect),
         detail: row.get("detail")?,
         checked_at: row.get("checked_at")?,
+        tool: row.get("tool")?,
+        tool_version: row.get("tool_version")?,
+        profile: row.get("profile")?,
+        sha256: row.get("sha256")?,
     })
 }
 
@@ -2392,10 +2398,7 @@ pub fn read_verify_results(
     let mut out = HashMap::with_capacity(paths.len());
     for chunk in paths.chunks(900) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!(
-            "SELECT file_path, file_size, file_mtime, verdict, detail, checked_at
-             FROM verify_results WHERE file_path IN ({placeholders})"
-        );
+        let sql = format!("SELECT * FROM verify_results WHERE file_path IN ({placeholders})");
         let mut stmt = conn.prepare(&sql)?;
         let params = rusqlite::params_from_iter(chunk.iter());
         let rows = stmt.query_map(params, row_to_verify_result)?;
@@ -2431,8 +2434,7 @@ pub fn ape_strips(conn: &Connection) -> Result<Vec<ApeStripRow>> {
 /// then suspect, each by path. The library-wide health report.
 pub fn corrupt_or_suspect(conn: &Connection) -> Result<Vec<VerifyResultRow>> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, file_size, file_mtime, verdict, detail, checked_at
-         FROM verify_results
+        "SELECT * FROM verify_results
          WHERE verdict IN ('corrupt', 'suspect')
          ORDER BY CASE verdict WHEN 'corrupt' THEN 0 ELSE 1 END, file_path",
     )?;

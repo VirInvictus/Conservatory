@@ -379,7 +379,7 @@ async fn play_uses_the_queued_audiobook_and_its_saved_cursor() {
         "--format",
         "json",
     ]);
-    let id = report["book_id"].as_i64().unwrap();
+    let id = report[0]["book_id"].as_i64().unwrap();
     let worker = spawn_worker(library.db.clone()).unwrap();
     let mut audio = {
         let pool = ReadPool::new(library.db.clone(), 1).unwrap();
@@ -436,4 +436,194 @@ async fn play_uses_the_queued_audiobook_and_its_saved_cursor() {
         "{stdout}"
     );
     assert!(stdout.contains("Resuming at 0.1s."), "{stdout}");
+}
+
+/// Quotes, a backslash, a tab, and non-ASCII text: what broke the hand-written
+/// JSON and split TSV rows.
+const NASTY: &str = "It's \"5\\6\"\tBjörk 日本";
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn json_and_tsv_survive_awkward_titles() {
+    let library = Library::new();
+    library.import();
+    let title = format!("title={NASTY}");
+    library.ok(&[
+        "tag",
+        "set",
+        library.db(),
+        SELECT,
+        &title,
+        "--root",
+        library.root(),
+        "--apply",
+    ]);
+    assert_eq!(library.track().title, NASTY);
+    library.ok(&["organize", library.db(), library.root(), "--apply"]);
+
+    let tsv = library.ok(&["search", library.db(), "format:flac"]);
+    let rows: Vec<&str> = tsv.lines().collect();
+    assert_eq!(rows.len(), 2, "{tsv}");
+    assert_eq!(rows[1].split('\t').count(), 4, "{tsv}");
+    assert!(rows[1].contains("It's \"5\\\\6\"\\tBjörk 日本"), "{tsv}");
+
+    let base = ["waveform", library.db(), "--root", library.root(), "--json"];
+    let none = library.json(&[&base[..2], &["title:absent"], &base[2..]].concat());
+    assert_eq!(none, serde_json::json!([]), "no match is an empty array");
+    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+        let all = library.json(&[&base[..2], &["format:flac"], &base[2..]].concat());
+        assert_eq!(all[0]["path"], library.track().file_path);
+        assert!(all[0]["path"].as_str().unwrap().contains("Björk 日本"));
+        assert!(!all[0]["peak"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn organize_jobs_need_no_root_and_report_in_fields() {
+    let library = Library::new();
+    library.import();
+    let jobs = library.json(&["organize", library.db(), "--jobs", "--format", "json"]);
+    assert_eq!(jobs[0]["state"], "completed");
+    library.ok(&["organize", library.db(), library.root(), "--jobs"]);
+    // Reaches the job itself, which is not in progress.
+    let cancel = library.run(&["organize", library.db(), "--cancel-job", "1"]);
+    assert!(!cancel.status.success());
+    assert!(stderr(&cancel).contains("cancelling job 1"));
+    let plain = library.run(&["organize", library.db()]);
+    assert_eq!(
+        plain.status.code(),
+        Some(2),
+        "a plain organize needs a root"
+    );
+
+    let applied = library.ok(&["organize", library.db(), library.root(), "--apply"]);
+    assert_eq!(applied, "job_id\ttracks\tcovers\n2\t0\t0\n");
+    let undone = library.ok(&["organize", library.db(), library.root(), "--undo", "2"]);
+    assert_eq!(undone, "undid\tcovers\n2\t0\n");
+}
+
+#[test]
+fn shelf_genre_set_refuses_an_unknown_album() {
+    let library = Library::new();
+    library.import();
+    let missing = library.run(&["shelf-genre-set", library.db(), "999", "Jazz"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("no album with id 999"));
+    assert!(missing.stdout.is_empty());
+    library.ok(&["shelf-genre-set", library.db(), "1", "Jazz"]);
+}
+
+#[test]
+fn failed_file_writes_fail_the_command() {
+    let mut library = Library::new();
+    library.source = library.sandbox.path().join("sample.mp3");
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../conservatory-core/tests/fixtures/audio/sample.mp3"
+        ),
+        &library.source,
+    )
+    .unwrap();
+    library.import();
+    let root = ["--root", library.root()];
+    let embed = [
+        &["embed-tags", library.db(), "format:mp3", "--apply"],
+        &root[..],
+    ]
+    .concat();
+    let strip = [&["apestrip", library.db(), "--apply"], &root[..]].concat();
+    library.ok(&embed);
+    library.ok(&strip);
+
+    fs::remove_file(library.root.join(library.track().file_path)).unwrap();
+    let embed = library.run(&embed);
+    assert_eq!(embed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&embed.stdout).contains("1 error(s)"));
+    let strip = library.run(&[&strip[..], &["--format", "json"]].concat());
+    assert_eq!(strip.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&strip.stdout).trim(), "[]");
+    assert!(stderr(&strip).contains("1 failed"));
+}
+
+#[cfg(feature = "podcasts")]
+#[test]
+fn a_failed_feed_fails_the_refresh() {
+    let library = Library::new();
+    library.import();
+    let none = library.json(&["podcast", "refresh", library.db(), "--format", "json"]);
+    assert_eq!(none, serde_json::json!([]));
+    let opml = library.sandbox.path().join("feeds.opml");
+    // Port 9 on loopback refuses the connection; nothing leaves the machine.
+    fs::write(
+        &opml,
+        r#"<opml version="2.0"><body><outline type="rss" text="It's down"
+            xmlUrl="http://127.0.0.1:9/feed.xml"/></body></opml>"#,
+    )
+    .unwrap();
+    library.ok(&["import-opml", library.db(), library.path(&opml)]);
+    let result = library.run(&["podcast", "refresh", library.db(), "--format", "json"]);
+    assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
+    let shows: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(shows[0]["title"], "It's down");
+    assert_eq!(shows[0]["status"], "failed");
+    assert!(!shows[0]["error"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn developer_verbs_are_hidden_and_read_the_real_settings() {
+    let library = Library::new();
+    let help = library.ok(&["--help"]);
+    assert!(!help.contains("debug-"), "{help}");
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("debug ")));
+    library.ok(&["debug", "fixture", library.db()]);
+    for verb in ["facets", "paths", "shelf-genre"] {
+        library.ok(&["debug", verb, library.db()]);
+    }
+    let dsp = || library.ok(&["debug", "dsp", library.db()]);
+    assert!(dsp().contains("mode=album"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let worker = spawn_worker(library.db.clone()).unwrap();
+        let pool = ReadPool::new(library.db.clone(), 1).unwrap();
+        let mut state = conservatory_core::db::get_audio_state(&pool.open().unwrap()).unwrap();
+        state.replaygain_mode = "track".into();
+        state.gapless = false;
+        worker.set_audio_state(state).await.unwrap();
+        worker.shutdown_ack().await.unwrap();
+    });
+    let changed = dsp();
+    assert!(changed.contains("mode=track"), "{changed}");
+    assert!(changed.contains("gapless:      no"), "{changed}");
+}
+
+#[cfg(feature = "audiobooks")]
+#[test]
+fn audiobook_json_is_one_document() {
+    let library = Library::new();
+    library.import();
+    let books = library.sandbox.path().join("books/An Author");
+    let m4b = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../conservatory-audiobooks/tests/fixtures/single/book.m4b"
+    ));
+    for (dir, file) in [("One", library.source.as_path()), ("Two", m4b)] {
+        fs::create_dir_all(books.join(dir)).unwrap();
+        fs::copy(file, books.join(dir).join(file.file_name().unwrap())).unwrap();
+    }
+    let report = library.json(&[
+        "audiobook",
+        "import",
+        library.db(),
+        library.path(books.parent().unwrap()),
+        library.root(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(report.as_array().unwrap().len(), 2, "{report}");
+    let list = library.json(&["audiobook", "list", library.db(), "--format", "json"]);
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
 }

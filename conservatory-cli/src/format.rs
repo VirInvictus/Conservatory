@@ -1,6 +1,11 @@
 //! Small output helpers shared by the report-producing verbs.
 
-/// "on" / "off" for a module-enabled flag (the `debug-dsp` / `dsp show` surface).
+use std::borrow::Cow;
+use std::path::Path;
+
+use serde_json::Value;
+
+/// "on" / "off" for a module-enabled flag (the `debug dsp` / `dsp show` surface).
 pub(crate) fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
@@ -18,28 +23,29 @@ pub(crate) fn fmt_duration(seconds: f64) -> String {
     }
 }
 
-/// A minimal JSON string literal (quote + escape) for the hand-rolled `--json`
-/// output (serde is not a CLI dependency).
-#[cfg_attr(
-    not(any(feature = "podcasts", feature = "audiobooks")),
-    allow(dead_code)
-)]
-pub(crate) fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+/// Print one JSON document. Every `--format json` / `--json` output goes through
+/// here, so strings are escaped by a real serializer.
+pub(crate) fn print_json(value: &Value) {
+    println!("{value}");
+}
+
+/// A TSV field: a tab or line break in the data must not become a column or a
+/// row. `\t`, `\n`, `\r`, and `\\` are written as those two characters.
+pub(crate) fn tsv(field: &str) -> Cow<'_, str> {
+    if !field.contains(['\t', '\n', '\r', '\\']) {
+        return Cow::Borrowed(field);
     }
-    out.push('"');
-    out
+    let escaped = field
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    Cow::Owned(escaped)
+}
+
+/// A path as a TSV field.
+pub(crate) fn tsv_path(path: &Path) -> String {
+    tsv(&path.to_string_lossy()).into_owned()
 }
 
 pub(crate) fn opt<T: std::fmt::Display>(value: &Option<T>) -> String {
@@ -66,5 +72,16 @@ pub(crate) fn num_of_f(track: Option<f64>, album: Option<f64>) -> String {
     match (track, album) {
         (None, None) => "-".to_string(),
         _ => format!("track {} / album {}", opt(&track), opt(&album)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tsv;
+
+    #[test]
+    fn tsv_fields_stay_on_one_line_and_in_one_column() {
+        assert_eq!(tsv("It's \"fine\" — Björk"), "It's \"fine\" — Björk");
+        assert_eq!(tsv("a\tb\r\nc\\d"), "a\\tb\\r\\nc\\\\d");
     }
 }

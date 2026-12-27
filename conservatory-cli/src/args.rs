@@ -63,54 +63,6 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Phase 1a smoke test: open the DB, run migrations, and round-trip a row
-    /// through the single-writer worker and the read-only pool.
-    DebugRoundtrip {
-        /// Path to the SQLite database (created if absent).
-        db: PathBuf,
-    },
-
-    /// Phase 1b smoke test: load a synthetic library into the schema through the
-    /// worker, then report the counts read back through the read pool.
-    DebugFixture {
-        /// Path to the SQLite database (created if absent).
-        db: PathBuf,
-        /// Fixture scale: small | medium | large | gate (50k tracks, the spec §13 scale).
-        #[arg(long, default_value = "small")]
-        scale: String,
-    },
-
-    /// Phase 1c smoke test: read an audio file's embedded tags into a draft and
-    /// extract the cover-art accent. Pure read, no database.
-    DebugTags {
-        /// Path to an audio file (flac / mp3 / opus / m4a / ...).
-        file: PathBuf,
-    },
-
-    /// Phase 2a smoke test: render the target path for every track in the DB
-    /// from the default template, and report any colliding paths. Read-only.
-    DebugPaths {
-        /// Path to the SQLite database.
-        db: PathBuf,
-    },
-
-    /// Phase 5.5a smoke test: resolve the playback profile for a track and print
-    /// the libmpv `af` chain it renders to (the ReplayGain head stage), plus the
-    /// ReplayGain / gapless / speed breakdown. Read-only.
-    DebugDsp {
-        /// Path to the SQLite database.
-        db: PathBuf,
-        /// A track id (omit for the first track in the library).
-        track_id: Option<i64>,
-    },
-
-    /// Phase 2b smoke test: derive each album's shelf genre from its track tags
-    /// and compare against the stored value. Read-only.
-    DebugShelfGenre {
-        /// Path to the SQLite database.
-        db: PathBuf,
-    },
-
     /// Import a folder (or file) into the library: scan, read tags, resolve, and
     /// move/copy into the managed tree (spec §5.4). Copies by default.
     Import {
@@ -132,8 +84,10 @@ pub(crate) enum Command {
     Organize {
         /// Path to the SQLite database.
         db: PathBuf,
-        /// Library root the relative DB paths hang off.
-        root: PathBuf,
+        /// Library root the relative DB paths hang off. Only `--jobs` and
+        /// `--cancel-job` work without it.
+        #[arg(required_unless_present_any = ["jobs", "cancel_job"])]
+        root: Option<PathBuf>,
         /// Execute the move (default is a dry-run preview).
         #[arg(long)]
         apply: bool,
@@ -260,7 +214,7 @@ pub(crate) enum Command {
     /// Compute the whole-track loudness envelope backing the GUI waveform seek
     /// bar (Phase 19a): an offline ffmpeg decode reduced to `buckets` normalized
     /// peaks, cached under `$XDG_CACHE_HOME/conservatory/waveforms/`. Prints an
-    /// ASCII sparkline per track (or the raw arrays with `--json`); the headless
+    /// ASCII sparkline per track (or a JSON array with the raw values with `--json`); the headless
     /// exercise of the core envelope + cache.
     Waveform {
         /// Path to the SQLite database.
@@ -487,11 +441,11 @@ pub(crate) enum Command {
         action: OutputAction,
     },
 
-    /// Phase 3b smoke test: dump the faceted-browse panes (Genre → Album Artist
-    /// → Album) with counts and the leaf track total. Read-only.
-    DebugFacets {
-        /// Path to the SQLite database.
-        db: PathBuf,
+    /// Developer tools: fixtures, and dumps of one engine layer at a time.
+    #[command(hide = true)]
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
     },
 
     /// Track credits (19b-iii): list the people credits of the tracks matching a
@@ -511,6 +465,50 @@ pub(crate) enum Command {
     Audiobook {
         #[command(subcommand)]
         action: AudiobookAction,
+    },
+}
+
+/// The hidden `debug` verbs. Not part of the supported command surface.
+#[derive(Subcommand)]
+pub(crate) enum DebugAction {
+    /// Load a synthetic library through the worker, then report the counts read
+    /// back through the read pool.
+    Fixture {
+        /// Path to the SQLite database (created if absent).
+        db: PathBuf,
+        /// Fixture scale: small | medium | large | gate (50k tracks, the spec §13 scale).
+        #[arg(long, default_value = "small")]
+        scale: String,
+    },
+    /// Read an audio file's embedded tags and the cover-art accent. No database.
+    Tags {
+        /// Path to an audio file (flac / mp3 / opus / m4a / ...).
+        file: PathBuf,
+    },
+    /// Dump the browse panes with counts and the leaf track total. Read-only.
+    Facets {
+        /// Path to the SQLite database.
+        db: PathBuf,
+    },
+    /// Render every track's path from the default template and report
+    /// collisions. Read-only.
+    Paths {
+        /// Path to the SQLite database.
+        db: PathBuf,
+    },
+    /// Compare each album's stored shelf genre with the one its tags derive.
+    /// Read-only.
+    ShelfGenre {
+        /// Path to the SQLite database.
+        db: PathBuf,
+    },
+    /// Resolve a track's playback profile from the library's audio settings and
+    /// print the libmpv `af` chain it renders to. Read-only.
+    Dsp {
+        /// Path to the SQLite database.
+        db: PathBuf,
+        /// A track id (omit for the first track in the library).
+        track_id: Option<i64>,
     },
 }
 

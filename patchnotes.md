@@ -1,5 +1,13 @@
 # Patch Notes
 
+## v0.12.0: make CLI output and exit codes scriptable (2026-12-26)
+
+- Every JSON output is now valid, whatever is in a title or path. `waveform --json` and `audiobook import --format json` print one array per run, where they used to print one object per item, and a query without matches prints `[]`. `podcast refresh` JSON adds the show title and the error. (#45)
+- TSV rows stay intact: a tab, line break, or backslash inside a field is escaped. `organize` reports apply, undo, and cancel as fields, and `apestrip` keeps its summary off standard output. Both `apestrip` and its undo support JSON. (#45)
+- **Changed exit status:** `embed-tags --apply`, `apestrip --apply`, `apestrip --undo`, and `podcast refresh` exit 1 when any item failed, after finishing the rest. (#45)
+- `organize --jobs` and `organize --cancel-job` no longer need a library root. `shelf-genre-set` refuses an album that does not exist. `cargo run -p conservatory-cli` works again as the README shows it. (#45)
+- **Moved:** the `debug-*` verbs are now `debug fixture`, `debug tags`, `debug facets`, `debug paths`, `debug shelf-genre`, and `debug dsp`, hidden from `--help`. `debug dsp` reads the library's ReplayGain and gapless settings instead of assuming the defaults. `debug-roundtrip` is gone. (#49)
+
 ## v0.11.1: split the window and CLI into focused modules (2026-12-26)
 
 - The browse window and the command line are now split into modules by area, from two files of about 7,000 lines each. No file in either split exceeds 1,400 lines. This is a pure move: the interface, verbs, flags, output, and exit statuses are unchanged. (#47)

@@ -8,9 +8,11 @@ use conservatory_core::mover::MoveMode;
 use conservatory_core::{
     ImportOptions, ImportReport, compute_accent, import_folder, mover, sync_album_cover,
 };
+use serde_json::json;
 
 use crate::args::Format;
 use crate::block_on;
+use crate::format::print_json;
 
 pub(crate) fn import(
     db: PathBuf,
@@ -60,16 +62,15 @@ async fn run_import(
 fn print_import_report(r: &ImportReport, format: Format) {
     let job = r.job_id.map(|j| j.to_string());
     match format {
-        Format::Json => println!(
-            "{{\"files_scanned\":{},\"skipped\":{},\"artists\":{},\"albums\":{},\"tracks\":{},\"job_id\":{},\"conflicts\":{}}}",
-            r.files_scanned,
-            r.skipped_unreadable,
-            r.artists,
-            r.albums,
-            r.tracks,
-            job.as_deref().unwrap_or("null"),
-            r.conflicts.len(),
-        ),
+        Format::Json => print_json(&json!({
+            "files_scanned": r.files_scanned,
+            "skipped": r.skipped_unreadable,
+            "artists": r.artists,
+            "albums": r.albums,
+            "tracks": r.tracks,
+            "job_id": r.job_id,
+            "conflicts": r.conflicts.len(),
+        })),
         Format::Tsv => {
             println!("files_scanned\tskipped\tartists\talbums\ttracks\tjob_id\tconflicts");
             println!(

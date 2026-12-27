@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use conservatory_core::build_af_chain;
 use conservatory_core::db::{ReadPool, get_episode, get_show_settings, spawn_worker};
+use serde_json::json;
 
 use crate::args::{Format, PodcastAction};
-use crate::format::{fmt_duration, json_str};
+use crate::format::{fmt_duration, print_json, tsv};
 use crate::{block_on, now_secs};
 
 /// Run a future on a fresh current-thread runtime (the CLI's worker pattern).
@@ -280,8 +281,8 @@ fn print_episode_rows(rows: &[conservatory_core::db::EpisodeListRow], format: Fo
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     r.id,
-                    r.show_title,
-                    r.title,
+                    tsv(&r.show_title),
+                    tsv(&r.title),
                     date(r),
                     dur(r),
                     state(r.played),
@@ -291,23 +292,18 @@ fn print_episode_rows(rows: &[conservatory_core::db::EpisodeListRow], format: Fo
             }
         }
         Format::Json => {
-            print!("[");
-            for (i, r) in rows.iter().enumerate() {
-                if i > 0 {
-                    print!(",");
-                }
-                print!(
-                    "{{\"id\":{},\"show\":{},\"title\":{},\"date\":\"{}\",\"state\":\"{}\",\"starred\":{},\"queued\":{}}}",
-                    r.id,
-                    json_str(&r.show_title),
-                    json_str(&r.title),
-                    date(r),
-                    state(r.played),
-                    r.starred,
-                    r.in_queue,
-                );
-            }
-            println!("]");
+            let rows = rows.iter().map(|r| {
+                json!({
+                    "id": r.id,
+                    "show": r.show_title,
+                    "title": r.title,
+                    "date": date(r),
+                    "state": state(r.played),
+                    "starred": r.starred,
+                    "queued": r.in_queue,
+                })
+            });
+            print_json(&rows.collect());
         }
         Format::Human => {
             if rows.is_empty() {
@@ -344,7 +340,9 @@ async fn run_podcast_add(db: PathBuf, url: String, format: Format) -> Result<()>
     worker.shutdown_ack().await.context("shutdown ack")?;
 
     match format {
-        Format::Json => println!("{{\"show_id\":{show_id},\"new\":{new},\"total\":{total}}}"),
+        Format::Json => {
+            print_json(&json!({ "show_id": show_id, "new": new, "total": total }));
+        }
         Format::Tsv => {
             println!("show_id\tnew\ttotal");
             println!("{show_id}\t{new}\t{total}");
@@ -416,26 +414,34 @@ async fn run_podcast_refresh(db: PathBuf, show_id: Option<i64>, format: Format) 
         Format::Tsv => {
             println!("show_id\ttitle\tstatus\tnew\ttotal");
             for o in &outcomes {
-                println!("{}\t{}\t{}", o.show_id, o.show_title, status_str(&o.status));
+                println!(
+                    "{}\t{}\t{}",
+                    o.show_id,
+                    tsv(&o.show_title),
+                    status_str(&o.status)
+                );
+                if let RefreshStatus::Failed(e) = &o.status {
+                    eprintln!("FAILED {}: {e}", o.show_title);
+                }
             }
         }
         Format::Json => {
-            print!("[");
-            for (i, o) in outcomes.iter().enumerate() {
-                if i > 0 {
-                    print!(",");
-                }
-                let (status, new, total) = match &o.status {
-                    RefreshStatus::Updated { new, total } => ("updated", *new, *total),
-                    RefreshStatus::NotModified => ("not_modified", 0, 0),
-                    RefreshStatus::Failed(_) => ("failed", 0, 0),
+            let rows = outcomes.iter().map(|o| {
+                let (status, new, total, error) = match &o.status {
+                    RefreshStatus::Updated { new, total } => ("updated", *new, *total, None),
+                    RefreshStatus::NotModified => ("not_modified", 0, 0, None),
+                    RefreshStatus::Failed(e) => ("failed", 0, 0, Some(e)),
                 };
-                print!(
-                    "{{\"show_id\":{},\"status\":\"{status}\",\"new\":{new},\"total\":{total}}}",
-                    o.show_id
-                );
-            }
-            println!("]");
+                json!({
+                    "show_id": o.show_id,
+                    "title": o.show_title,
+                    "status": status,
+                    "new": new,
+                    "total": total,
+                    "error": error,
+                })
+            });
+            print_json(&rows.collect());
         }
         Format::Human => {
             for o in &outcomes {
@@ -453,6 +459,15 @@ async fn run_podcast_refresh(db: PathBuf, show_id: Option<i64>, format: Format) 
             }
         }
     }
+    let failed = outcomes
+        .iter()
+        .filter(|o| matches!(o.status, RefreshStatus::Failed(_)))
+        .count();
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} feed(s) failed to refresh",
+        outcomes.len()
+    );
     Ok(())
 }
 

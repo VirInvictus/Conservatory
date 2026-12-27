@@ -4,56 +4,35 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use conservatory_core::db::fixtures::FixtureScale;
-use conservatory_core::db::{
-    ReadPool, fixtures, library_counts, probe_read, spawn_worker, track_render_rows,
-};
+use conservatory_core::db::{ReadPool, fixtures, library_counts, spawn_worker, track_render_rows};
 use conservatory_core::{
     GenreVocab, PathTemplate, PlaybackConfig, TrackFields, build_af_chain, compute_accent,
     find_collisions, find_cover_bytes, read_track, resolve_album, resolve_music_profile,
 };
 
+use crate::args::DebugAction;
+use crate::block_on;
 use crate::format::{join, num_of, num_of_f, on_off, opt};
 
-pub(crate) fn debug_roundtrip(db: PathBuf) -> Result<()> {
-    // Write commands spin up the worker on a current-thread runtime and shut
-    // down cleanly (the Atrium/Belfry pattern, spec §9).
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building current-thread runtime")?;
-    runtime.block_on(run_roundtrip(db))
+pub(crate) fn debug(action: DebugAction) -> Result<()> {
+    match action {
+        DebugAction::Fixture { db, scale } => debug_fixture(db, scale),
+        DebugAction::Tags { file } => debug_tags(file),
+        DebugAction::Facets { db } => debug_facets(db),
+        DebugAction::Paths { db } => debug_paths(db),
+        DebugAction::ShelfGenre { db } => debug_shelf_genre(db),
+        DebugAction::Dsp { db, track_id } => debug_dsp(db, track_id),
+    }
 }
 
-async fn run_roundtrip(db: PathBuf) -> Result<()> {
-    let worker = spawn_worker(db.clone()).context("spawning worker")?;
-    worker
-        .probe_write("hello", "world")
-        .await
-        .context("probe write")?;
-
-    let pool = ReadPool::new(db, 3).context("opening read pool")?;
-    let value = probe_read(&pool, "hello")
-        .context("probe read")?
-        .context("round-trip failed: value missing after write")?;
-
-    worker.shutdown_ack().await.context("shutdown ack")?;
-
-    println!("OK: hello={value}");
-    Ok(())
-}
-
-pub(crate) fn debug_fixture(db: PathBuf, scale: String) -> Result<()> {
+fn debug_fixture(db: PathBuf, scale: String) -> Result<()> {
     let scale: FixtureScale = scale
         .parse()
         .with_context(|| format!("invalid scale {scale:?} (expected small|medium|large|gate)"))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("building current-thread runtime")?;
-    runtime.block_on(run_fixture(db, scale))
+    block_on(run_fixture(db, scale))
 }
 
-pub(crate) fn debug_tags(file: PathBuf) -> Result<()> {
+fn debug_tags(file: PathBuf) -> Result<()> {
     let draft = read_track(&file).with_context(|| format!("reading tags from {file:?}"))?;
 
     println!("source:       {}", draft.source_path.display());
@@ -88,7 +67,7 @@ pub(crate) fn debug_tags(file: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn debug_dsp(db: PathBuf, track_id: Option<i64>) -> Result<()> {
+fn debug_dsp(db: PathBuf, track_id: Option<i64>) -> Result<()> {
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
     let conn = pool.open().context("opening pool connection")?;
 
@@ -105,11 +84,11 @@ pub(crate) fn debug_dsp(db: PathBuf, track_id: Option<i64>) -> Result<()> {
         .context("looking up track")?
         .ok_or_else(|| anyhow::anyhow!("no track with id {id}"))?;
 
-    let cfg = PlaybackConfig::default();
+    let audio = conservatory_core::db::get_audio_state(&conn).context("reading audio state")?;
+    let cfg = PlaybackConfig::from_audio_state(&audio);
     let profile = resolve_music_profile(&track, &cfg);
     let eq = conservatory_core::db::get_eq_state(&conn).context("reading EQ state")?;
     let peq = conservatory_core::db::list_peq_bands(&conn).context("reading parametric bands")?;
-    let audio = conservatory_core::db::get_audio_state(&conn).context("reading audio state")?;
     let dsp = &audio.dsp;
     let chain = build_af_chain(
         &profile,
@@ -178,7 +157,7 @@ pub(crate) fn debug_dsp(db: PathBuf, track_id: Option<i64>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn debug_paths(db: PathBuf) -> Result<()> {
+fn debug_paths(db: PathBuf) -> Result<()> {
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
     let conn = pool.open().context("opening pool connection")?;
     let rows = track_render_rows(&conn).context("reading track render rows")?;
@@ -214,7 +193,7 @@ pub(crate) fn debug_paths(db: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn debug_shelf_genre(db: PathBuf) -> Result<()> {
+fn debug_shelf_genre(db: PathBuf) -> Result<()> {
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
     let conn = pool.open().context("opening pool connection")?;
     let vocab = GenreVocab::load(&conn).context("loading genre vocabulary")?;
@@ -241,7 +220,7 @@ pub(crate) fn debug_shelf_genre(db: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn debug_facets(db: PathBuf) -> Result<()> {
+fn debug_facets(db: PathBuf) -> Result<()> {
     use conservatory_core::db::{FacetField, facet_rows, facet_tracks};
     let pool = ReadPool::new(db, 3).context("opening read pool")?;
     let conn = pool.open().context("opening pool connection")?;

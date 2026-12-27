@@ -9,8 +9,10 @@ use conservatory_core::{
     Evidence, FileReport, Outcome, VerifyOptions, VerifyVerdict, envelope_for, ffmpeg_available,
     replaygain_from_file, rsgain_available, scan_album_files, verify_selection,
 };
+use serde_json::json;
 
 use crate::cmd::refresh_move_identity;
+use crate::format::{print_json, tsv};
 use crate::select::resolve_selector;
 
 pub(crate) async fn run_replaygain_scan(
@@ -112,7 +114,10 @@ pub(crate) async fn run_waveform(
     let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let ids = resolve_selector(&pool, &query)?;
     if ids.is_empty() {
-        println!("no tracks match {query:?}");
+        eprintln!("no tracks match {query:?}");
+        if json {
+            print_json(&json!([]));
+        }
         return Ok(());
     }
     if !ffmpeg_available() {
@@ -131,6 +136,13 @@ pub(crate) async fn run_waveform(
     };
     selected.sort_by_key(|(id, _)| *id);
 
+    // Four decimals are plenty for a drawn waveform.
+    let round = |v: &[f32]| -> Vec<f64> {
+        v.iter()
+            .map(|x| (f64::from(*x) * 1e4).round() / 1e4)
+            .collect()
+    };
+    let mut rows = Vec::new();
     for (track_id, rel) in &selected {
         let abs = root.join(rel);
         let env = match envelope_for(&abs, buckets) {
@@ -141,29 +153,24 @@ pub(crate) async fn run_waveform(
             }
         };
         if json {
-            let peak = env
-                .peak
-                .iter()
-                .map(|v| format!("{v:.4}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let rms = env
-                .rms
-                .iter()
-                .map(|v| format!("{v:.4}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            println!(
-                "{{\"track_id\":{track_id},\"path\":{rel:?},\"buckets\":{},\"peak\":[{peak}],\"rms\":[{rms}]}}",
-                env.buckets
-            );
+            rows.push(json!({
+                "track_id": track_id,
+                "path": rel,
+                "buckets": env.buckets,
+                "peak": round(&env.peak),
+                "rms": round(&env.rms),
+            }));
         } else {
             println!(
-                "{track_id}\t{rel}\t{}\t{}",
+                "{track_id}\t{}\t{}\t{}",
+                tsv(rel),
                 env.buckets,
                 sparkline(&env.peak, 72)
             );
         }
+    }
+    if json {
+        print_json(&rows.into());
     }
     Ok(())
 }

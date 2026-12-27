@@ -11,8 +11,10 @@ use conservatory_core::{
     AuditOptions, AuditReport, DedupOptions, DuplicateReport, LibraryStats, compute_stats,
     find_duplicates, format_size, run_audit,
 };
+use serde_json::json;
 
 use crate::args::{AuditTier, DupeTier, Format};
+use crate::format::{print_json, tsv};
 
 /// Map the repeatable `--tier` flags to `DedupOptions` (empty = all tiers).
 fn dedup_options(tiers: &[DupeTier]) -> DedupOptions {
@@ -37,13 +39,12 @@ pub(crate) fn run_duplicates(db: PathBuf, tiers: Vec<DupeTier>, format: Format) 
     match format {
         Format::Human => print_duplicates_human(&report),
         Format::Tsv => print_duplicates_tsv(&report),
-        Format::Json => println!(
-            "{{\"exact_albums\":{},\"multiformat\":{},\"similar_albums\":{},\"track_dupes\":{}}}",
-            report.exact_albums.len(),
-            report.multiformat.len(),
-            report.similar_albums.len(),
-            report.track_dupes.len(),
-        ),
+        Format::Json => print_json(&json!({
+            "exact_albums": report.exact_albums.len(),
+            "multiformat": report.multiformat.len(),
+            "similar_albums": report.similar_albums.len(),
+            "track_dupes": report.track_dupes.len(),
+        })),
     }
     Ok(())
 }
@@ -102,25 +103,38 @@ fn print_duplicates_human(report: &DuplicateReport) {
 
 fn print_duplicates_tsv(report: &DuplicateReport) {
     for d in &report.exact_albums {
-        println!("exact\t{}\t{}\t{}", d.artist, d.album, d.folders.join(";"));
+        println!(
+            "exact\t{}\t{}\t{}",
+            tsv(&d.artist),
+            tsv(&d.album),
+            tsv(&d.folders.join(";"))
+        );
     }
     for d in &report.multiformat {
         let no = d.track_no.map(|n| n.to_string()).unwrap_or_default();
         println!(
             "multiformat\t{}\t{no}\t{}\t{}",
-            d.album_folder,
-            d.title,
-            d.files.join(";")
+            tsv(&d.album_folder),
+            tsv(&d.title),
+            tsv(&d.files.join(";"))
         );
     }
     for d in &report.similar_albums {
         println!(
             "similar\t{}\t{:.2}\t{}\t{}",
-            d.artist, d.ratio, d.a.title, d.b.title
+            tsv(&d.artist),
+            d.ratio,
+            tsv(&d.a.title),
+            tsv(&d.b.title)
         );
     }
     for d in &report.track_dupes {
-        println!("track\t{}\t{}\t{}", d.artist, d.title, d.files.join(";"));
+        println!(
+            "track\t{}\t{}\t{}",
+            tsv(&d.artist),
+            tsv(&d.title),
+            tsv(&d.files.join(";"))
+        );
     }
 }
 
@@ -165,15 +179,14 @@ pub(crate) fn run_audit_verb(
     match format {
         Format::Human => print_audit_human(&report, &opts),
         Format::Tsv => print_audit_tsv(&report),
-        Format::Json => println!(
-            "{{\"missing_tags\":{},\"low_bitrate\":{},\"replaygain\":{},\"missing_art\":{},\"low_res_art\":{},\"stray_ape\":{}}}",
-            report.missing_tags.len(),
-            report.low_bitrate.len(),
-            report.replaygain.len(),
-            report.missing_art.len(),
-            report.low_res_art.len(),
-            report.stray_ape.len(),
-        ),
+        Format::Json => print_json(&json!({
+            "missing_tags": report.missing_tags.len(),
+            "low_bitrate": report.low_bitrate.len(),
+            "replaygain": report.replaygain.len(),
+            "missing_art": report.missing_art.len(),
+            "low_res_art": report.low_res_art.len(),
+            "stray_ape": report.stray_ape.len(),
+        })),
     }
     Ok(())
 }
@@ -239,35 +252,47 @@ fn print_audit_human(report: &AuditReport, opts: &AuditOptions) {
 
 fn print_audit_tsv(report: &AuditReport) {
     for d in &report.missing_tags {
-        println!("tags\t{}\t{}", d.file_path, d.missing.labels().join(","));
+        println!(
+            "tags\t{}\t{}",
+            tsv(&d.file_path),
+            d.missing.labels().join(",")
+        );
     }
     for d in &report.low_bitrate {
         let br = d.bitrate.map(|b| b.to_string()).unwrap_or_default();
         println!(
             "bitrate\t{}\t{}\t{br}",
-            d.file_path,
+            tsv(&d.file_path),
             d.format.as_deref().unwrap_or("")
         );
     }
     for d in &report.replaygain {
         println!(
             "replaygain\t{}\t{}\t{}",
-            d.artist,
-            d.title,
+            tsv(&d.artist),
+            tsv(&d.title),
             d.bucket.as_str()
         );
     }
     for d in &report.missing_art {
-        println!("art\t{}\t{}\t{}", d.artist, d.title, d.folder_path);
+        println!(
+            "art\t{}\t{}\t{}",
+            tsv(&d.artist),
+            tsv(&d.title),
+            tsv(&d.folder_path)
+        );
     }
     for d in &report.low_res_art {
         println!(
             "artres\t{}\t{}\t{}x{}",
-            d.artist, d.title, d.width, d.height
+            tsv(&d.artist),
+            tsv(&d.title),
+            d.width,
+            d.height
         );
     }
     for d in &report.stray_ape {
-        println!("ape\t{}", d.file_path);
+        println!("ape\t{}", tsv(&d.file_path));
     }
 }
 
@@ -431,20 +456,15 @@ fn print_stats_tsv(s: &LibraryStats, top: usize) {
 }
 
 fn print_stats_json(s: &LibraryStats) {
-    let size = s
-        .total_size_bytes
-        .map(|b| b.to_string())
-        .unwrap_or_else(|| "null".to_string());
-    println!(
-        "{{\"total_tracks\":{},\"total_albums\":{},\"total_artists\":{},\"total_size_bytes\":{},\"total_duration_secs\":{:.0},\"fully_tagged\":{},\"formats\":{},\"genres\":{},\"artists\":{}}}",
-        s.total_tracks,
-        s.total_albums,
-        s.total_artists,
-        size,
-        s.total_duration_secs,
-        s.fully_tagged,
-        s.formats.len(),
-        s.genres.len(),
-        s.top_artists.len(),
-    );
+    print_json(&json!({
+        "total_tracks": s.total_tracks,
+        "total_albums": s.total_albums,
+        "total_artists": s.total_artists,
+        "total_size_bytes": s.total_size_bytes,
+        "total_duration_secs": s.total_duration_secs.round() as i64,
+        "fully_tagged": s.fully_tagged,
+        "formats": s.formats.len(),
+        "genres": s.genres.len(),
+        "artists": s.top_artists.len(),
+    }));
 }

@@ -39,6 +39,7 @@ use crate::cmd::scrobble::run_scrobble;
 use crate::cmd::search::{credits, search};
 use crate::cmd::sound::{dsp, eq, output, peq};
 use crate::cmd::tag::{embed_tags, tag};
+use crate::cmd::update::run_update;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -46,6 +47,15 @@ fn main() -> Result<()> {
     conservatory_core::debug::log_memory("cli-start");
     let result = match cli.command {
         Some(Command::Debug { action }) => debug(action),
+        Some(Command::Update {
+            db,
+            query,
+            root,
+            apply,
+            force,
+            organize,
+            format,
+        }) => block_on(run_update(db, query, root, apply, force, organize, format)),
         Some(Command::Import {
             db,
             source,

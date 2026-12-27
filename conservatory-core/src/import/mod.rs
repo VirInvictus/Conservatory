@@ -307,6 +307,7 @@ pub async fn import_folder(
         artists,
         tracks,
         job_id,
+        files,
     } = match prepared {
         Ok(prepared) => prepared,
         Err(Error::MoveRefused(conflicts)) => {
@@ -320,6 +321,10 @@ pub async fn import_folder(
         Err(e) => return Err(e),
     };
     mover::run_job(worker, pool, job_id).await?;
+    // The managed copies, not the sources: a copy has its own mtime.
+    if let Err(e) = crate::rescan::record_imported(worker, files).await {
+        tracing::warn!(error = %e, "file states not recorded");
+    }
 
     // Cover to disk (Phase 5d): the move has created the album folders, so write
     // each album's cover.jpg and record its path. Best-effort: a cover failure
@@ -394,6 +399,8 @@ pub(crate) struct PreparedImport {
     artists: usize,
     tracks: usize,
     job_id: i64,
+    /// `(track id, managed path)` of every imported file.
+    files: Vec<(i64, PathBuf)>,
 }
 
 impl ImportBatch {
@@ -443,6 +450,7 @@ impl ImportBatch {
 
         let tracks = planned_tracks.len();
         let mut ops = Vec::with_capacity(planned_tracks.len());
+        let mut files = Vec::with_capacity(planned_tracks.len());
         for pt in planned_tracks {
             let PlannedTrack {
                 album_idx,
@@ -499,6 +507,7 @@ impl ImportBatch {
                 )?;
                 writes::link_track_credit(&tx, track_id, artist_id, credit.role)?;
             }
+            files.push((track_id, root.join(&rel)));
             ops.push(MoveOp {
                 track_id: Some(track_id),
                 album_id: Some(album_id),
@@ -570,6 +579,7 @@ impl ImportBatch {
             artists: artist_ids.len(),
             tracks,
             job_id,
+            files,
         })
     }
 }

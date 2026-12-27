@@ -167,6 +167,34 @@ pub(crate) enum Command {
         apply: bool,
     },
 
+    /// Bring tags edited outside Conservatory (Picard, Kid3, rsgain) into the
+    /// database. A dry run by default. Files that did not change since they were
+    /// last read are skipped. Ratings, plays, stars, and shelf genres are kept,
+    /// and a tag the file lacks clears nothing. Missing files are only reported.
+    Update {
+        /// Path to the SQLite database.
+        db: PathBuf,
+        /// Search expression selecting the tracks to compare.
+        query: String,
+        /// Library root the relative track paths hang off.
+        #[arg(long)]
+        root: PathBuf,
+        /// Write the differences to the database.
+        #[arg(long)]
+        apply: bool,
+        /// Read every selected file, and accept the file's tags where no earlier
+        /// state is recorded. Overwrites database edits that were never embedded.
+        #[arg(long)]
+        force: bool,
+        /// Also move the affected files to match their new tags (undo with
+        /// `organize --undo`).
+        #[arg(long)]
+        organize: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+
     /// Scan + write ReplayGain for the matched tracks via rsgain (spec §16.7,
     /// Phase 5c). Per-album album gain; refreshes the DB columns the player reads.
     Replaygain {

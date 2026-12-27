@@ -206,7 +206,7 @@ pub(crate) fn set_tracks_genres(
 }
 
 /// The genre replace for one track, inside the caller's open transaction.
-fn set_track_genres_in(tx: &Connection, track_id: i64, genres: &[String]) -> Result<()> {
+pub(crate) fn set_track_genres_in(tx: &Connection, track_id: i64, genres: &[String]) -> Result<()> {
     tx.execute(
         "DELETE FROM track_genres WHERE track_id = ?1",
         params![track_id],
@@ -226,6 +226,19 @@ fn set_track_genres_in(tx: &Connection, track_id: i64, genres: &[String]) -> Res
              ON CONFLICT(track_id, genre_id) DO NOTHING",
             params![track_id, genre_id],
         )?;
+    }
+    Ok(())
+}
+
+/// Record the file state each track was last read from (issue #51).
+pub(crate) fn set_file_states(
+    conn: &Connection,
+    states: &[(i64, crate::rescan::FileState)],
+) -> Result<()> {
+    let mut stmt =
+        conn.prepare("UPDATE tracks SET file_size = ?2, file_mtime_ns = ?3 WHERE id = ?1")?;
+    for (id, state) in states {
+        stmt.execute(params![id, state.size, state.mtime_ns])?;
     }
     Ok(())
 }

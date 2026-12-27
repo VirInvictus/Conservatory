@@ -559,6 +559,17 @@ pub(crate) enum Command {
         reply: oneshot::Sender<Result<()>>,
     },
 
+    /// Write a reconciliation plan (issue #51), one tx.
+    ApplyRescan {
+        batch: crate::rescan::RescanBatch,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Record the file state tracks were last read from, one tx.
+    SetFileStates {
+        states: Vec<(i64, crate::rescan::FileState)>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+
     /// Upsert a batch of integrity-verification results (Phase 8a), one tx.
     UpsertVerifyResults {
         rows: Vec<VerifyResultRow>,
@@ -807,6 +818,8 @@ impl Command {
             Self::EnqueueScrobbleFor { .. } => "enqueue_scrobble_for",
             Self::DeleteScrobble { .. } => "delete_scrobble",
             Self::BumpScrobbleAttempt { .. } => "bump_scrobble_attempt",
+            Self::ApplyRescan { .. } => "apply_rescan",
+            Self::SetFileStates { .. } => "set_file_states",
             Self::UpsertVerifyResults { .. } => "upsert_verify_results",
             Self::UpsertShowSettings { .. } => "upsert_show_settings",
             Self::ReplaceChapters { .. } => "replace_chapters",

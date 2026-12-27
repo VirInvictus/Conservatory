@@ -12,7 +12,7 @@ use conservatory_core::{
 };
 
 use crate::args::TagAction;
-use crate::cmd::refresh_move_identity;
+use crate::cmd::{after_own_write, is_recorded};
 use crate::select::{matched_tracks_and_albums, resolve_selector};
 use crate::{block_on, now_secs};
 
@@ -469,9 +469,10 @@ async fn run_embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) 
             continue;
         }
         if let Some(worker) = &worker {
+            let recorded = is_recorded(&pool, &root, &r.file_path);
             match write_track_tags(&path, &target) {
                 Ok(()) => {
-                    refresh_move_identity(worker, &pool, &path).await;
+                    after_own_write(worker, &pool, &root, &r.file_path, recorded).await;
                     written += 1;
                 }
                 Err(e) => {

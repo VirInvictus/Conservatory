@@ -1670,7 +1670,8 @@ before the 50k-library gate session so the gate is one command by then.
 - [x] The mem_check harness port from Viaduct: a synthetic corpus, `VmHWM` read from `/proc/self/status`, pass/fail against the spec §13 budgets; converts the 50k-library memory gate into one command. *(Landed 2026-10-07 as the `mem_check` bin in `conservatory-cli` (b4b7b2f): `FixtureScale::Gate` (1,000 × 5 × 10 = 50,000 tracks) through the real worker, the GUI's exact startup load, VmHWM/VmRSS checkpoints plus a drop-and-settle leak check; `cargo run --release --bin mem_check`.)*
 - [ ] Backup rotation: `backup --rotate N`, a `[backup]` config section, and a documented systemd user timer; with the curated-JSON export below, it makes spec §5.6's protection story fully true.
 - [x] A MISSING verify outcome, so a vanished file no longer reads as CORRUPT (v0.11.0, issue 65).
-- [ ] Missing-file audit tier: an existence-only walk that needs no decoder.
+- [ ] Missing-file audit tier: an existence-only walk that needs no decoder. (`update` lists missing music files since v0.13.0.)
+- [x] `update`: bring outside tag edits into the database without losing curated data (v0.13.0, issue 51).
 - [ ] Curated-layer JSON export: the read-only `export-curated` verb (serde and serde_json are already in-tree).
 - [ ] Library-health GUI page (the threading split it needed landed 2026-09-15) and listening-history surfaces (the sessions table has been written since 6c-ii and is read by exactly one CLI printer).
 - [ ] MPRIS Shuffle + LoopStatus parity: the engine has both states and the zbus wiring exists for the rest, but headset and desktop controls cannot see them today. (Shuffle's behavior itself became engine-authoritative on 2026-10-08: the toggle reshuffles the live queue and reports the permutation for the DB mirror, so the property exposure is the only piece left.)

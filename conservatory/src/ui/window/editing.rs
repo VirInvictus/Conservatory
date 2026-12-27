@@ -9,7 +9,7 @@ use conservatory_core::db::{MediaKind, get_album, get_artist, track_render_rows,
 use conservatory_core::mover::{MoveKind, MoveMode, MoveOp, organize_ops};
 use conservatory_core::{
     Assignment, TagWrite, any_path_affecting, build_album_edit, build_track_edit, common_value,
-    genres_assignment, mover, parse_assignment, write_track_tags,
+    genres_assignment, mover, parse_assignment, rescan, write_track_tags,
 };
 use vir_gtk::widgets::{Alert, Appearance};
 
@@ -685,15 +685,26 @@ impl ConservatoryWindow {
         let (mut written, mut errors) = (0usize, 0usize);
         for r in &rows {
             let path = root.join(&r.file_path);
+            let recorded = rescan::is_recorded(pool, root, &r.file_path).unwrap_or(false);
             match write_track_tags(&path, &TagWrite::from(r)) {
                 Ok(()) => {
                     written += 1;
                     // Keep the move journal aware of our own rewrite, so a
-                    // later undo still recognises the file.
-                    if let (Some(rt), Some(worker)) = (imp.runtime.get(), imp.worker.get())
-                        && let Err(e) = rt.block_on(mover::refresh_identity(worker, pool, &path))
-                    {
-                        eprintln!("embed-tags: {}: move journal: {e}", r.file_path);
+                    // later undo still recognises the file, and `update` from
+                    // taking it for an outside edit.
+                    if let (Some(rt), Some(worker)) = (imp.runtime.get(), imp.worker.get()) {
+                        if let Err(e) = rt.block_on(mover::refresh_identity(worker, pool, &path)) {
+                            eprintln!("embed-tags: {}: move journal: {e}", r.file_path);
+                        }
+                        if let Err(e) = rt.block_on(rescan::record_own_write(
+                            worker,
+                            pool,
+                            root,
+                            &r.file_path,
+                            recorded,
+                        )) {
+                            eprintln!("embed-tags: {}: file state: {e}", r.file_path);
+                        }
                     }
                 }
                 Err(e) => {

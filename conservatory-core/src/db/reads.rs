@@ -112,6 +112,52 @@ pub fn artist_id_by_sort(conn: &Connection, sort_name: &str) -> Result<Option<i6
     .map_err(Into::into)
 }
 
+/// The recorded state of every track file that has one, by track id.
+pub fn file_states(conn: &Connection) -> Result<HashMap<i64, crate::rescan::FileState>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, file_size, file_mtime_ns FROM tracks
+         WHERE file_size IS NOT NULL AND file_mtime_ns IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            crate::rescan::FileState {
+                size: r.get(1)?,
+                mtime_ns: r.get(2)?,
+            },
+        ))
+    })?;
+    rows.map(|r| r.map_err(Into::into)).collect()
+}
+
+/// The recorded state of the track at `file_path`, if it has one.
+pub fn file_state_at(
+    conn: &Connection,
+    file_path: &str,
+) -> Result<Option<crate::rescan::FileState>> {
+    conn.query_row(
+        "SELECT file_size, file_mtime_ns FROM tracks
+         WHERE file_path = ?1 AND file_size IS NOT NULL AND file_mtime_ns IS NOT NULL",
+        [file_path],
+        |r| {
+            Ok(crate::rescan::FileState {
+                size: r.get(0)?,
+                mtime_ns: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// An album's `(track id, file path)` pairs in path order.
+pub fn album_tracks(conn: &Connection, album_id: i64) -> Result<Vec<(i64, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, file_path FROM tracks WHERE album_id = ?1 ORDER BY file_path")?;
+    let rows = stmt.query_map([album_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.map(|r| r.map_err(Into::into)).collect()
+}
+
 pub fn get_track(conn: &Connection, id: i64) -> Result<Option<Track>> {
     conn.query_row(
         "SELECT * FROM tracks WHERE id = ?1",

@@ -11,7 +11,7 @@ use conservatory_core::{
 };
 use serde_json::json;
 
-use crate::cmd::refresh_move_identity;
+use crate::cmd::{after_own_write, is_recorded};
 use crate::format::{print_json, tsv};
 use crate::select::resolve_selector;
 
@@ -66,10 +66,14 @@ pub(crate) async fn run_replaygain_scan(
     let mut scanned = 0usize;
     for group in by_album.values() {
         let files: Vec<PathBuf> = group.iter().map(|(_, fp)| root.join(fp)).collect();
+        let recorded: Vec<bool> = group
+            .iter()
+            .map(|(_, fp)| is_recorded(&pool, &root, fp))
+            .collect();
         scan_album_files(&files, target_lufs).context("running rsgain")?;
-        for (track_id, fp) in group {
+        for ((track_id, fp), recorded) in group.iter().zip(recorded) {
             let path = root.join(fp);
-            refresh_move_identity(&worker, &pool, &path).await;
+            after_own_write(&worker, &pool, &root, fp, recorded).await;
             let (track_gain, album_gain) = replaygain_from_file(&path)?;
             worker
                 .set_track_replaygain(*track_id, track_gain, album_gain)

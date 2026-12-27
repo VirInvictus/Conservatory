@@ -11,7 +11,7 @@ use conservatory_core::{
 use serde_json::json;
 
 use crate::args::Format;
-use crate::cmd::refresh_move_identity;
+use crate::cmd::{after_own_write, is_recorded};
 use crate::format::{print_json, tsv};
 
 pub(crate) async fn run_apestrip(
@@ -112,9 +112,10 @@ pub(crate) async fn run_apestrip(
             results.push((fp.as_str(), "failed"));
             continue;
         }
+        let recorded = is_recorded(&pool, &root, fp);
         match commit_strip(&root.join(fp), &plan.stripped) {
             Ok(()) => {
-                refresh_move_identity(&worker, &pool, &root.join(fp)).await;
+                after_own_write(&worker, &pool, &root, fp, recorded).await;
                 results.push((fp.as_str(), "stripped"));
             }
             Err(e) => {
@@ -181,10 +182,11 @@ async fn run_apestrip_undo(db: PathBuf, root: PathBuf, format: Format) -> Result
             results.push((row.file_path.as_str(), "skipped"));
             continue;
         };
+        let recorded = is_recorded(&pool, &root, &row.file_path);
         match write_atomic_plain(&abs, &restored_bytes) {
             Ok(()) => {
                 let _ = worker.delete_ape_strip(row.file_path.clone()).await;
-                refresh_move_identity(&worker, &pool, &abs).await;
+                after_own_write(&worker, &pool, &root, &row.file_path, recorded).await;
                 results.push((row.file_path.as_str(), "restored"));
             }
             Err(e) => {

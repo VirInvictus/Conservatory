@@ -31,6 +31,7 @@ pub mod path_template;
 pub mod player;
 pub mod playlist;
 pub mod replaygain;
+pub mod rescan;
 pub mod scrobble;
 pub mod secret;
 pub mod shelf_genre;

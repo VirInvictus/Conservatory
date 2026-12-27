@@ -820,6 +820,22 @@ impl WorkerHandle {
         .await
     }
 
+    /// Write everything a reconciliation plan found, in one transaction.
+    pub async fn apply_rescan(&self, plan: &crate::rescan::RescanPlan) -> Result<()> {
+        let batch = plan.batch.clone();
+        self.dispatch(|reply| Command::ApplyRescan { batch, reply })
+            .await
+    }
+
+    /// Record the file state each track was last read from.
+    pub async fn set_file_states(
+        &self,
+        states: Vec<(i64, crate::rescan::FileState)>,
+    ) -> Result<()> {
+        self.dispatch(|reply| Command::SetFileStates { states, reply })
+            .await
+    }
+
     /// Upsert a batch of integrity-verification results (Phase 8a), one tx.
     pub async fn upsert_verify_results(&self, rows: Vec<VerifyResultRow>) -> Result<()> {
         self.dispatch(|reply| Command::UpsertVerifyResults { rows, reply })
@@ -1621,6 +1637,16 @@ fn handle(conn: &mut Connection, command: Command) {
             reply,
         } => {
             let _ = reply.send(writes::bump_scrobble_attempt(conn, id, next_attempt_at));
+        }
+        Command::ApplyRescan { batch, reply } => {
+            let _ = reply.send(batch.apply(conn));
+        }
+        Command::SetFileStates { states, reply } => {
+            let result = conn.transaction().map_err(Into::into).and_then(|tx| {
+                writes::set_file_states(&tx, &states)?;
+                tx.commit().map_err(Into::into)
+            });
+            let _ = reply.send(result);
         }
         Command::UpsertVerifyResults { rows, reply } => {
             let _ = reply.send(writes::upsert_verify_results(conn, &rows));

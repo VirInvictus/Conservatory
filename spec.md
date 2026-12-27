@@ -1,12 +1,12 @@
 # Conservatory — Application Specification
 
-**Version:** 0.12.0 (Phases 0–19 shipped, including Phase 9 (scrobbling, v0.3.1–v0.3.6), Phase 26 (de-adwaita, `0.3.0`), and the Phase 19 + 9 milestone (`v0.4.4`); v0.4.5 landed the Flatpak build-dependency modules, v0.5.0 the interaction tier, v0.6.0 the consumer wave, v0.7.0 the data-safety stamp, v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups (engine-authoritative shuffle, budgeted cover decodes), v0.9.2 the gate-defect wave (album-merge rendering, undo cover pruning, `.lrc` sidecar claiming), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), and v0.10.1 the Release-mint fix (issue #11). v0.10.2 fixes unknown-duration scrobble eligibility. v0.10.3 hardens import and mover recovery. See §17 and roadmap.md.)
+**Version:** 0.13.0 (Phases 0–19 shipped, including Phase 9 (scrobbling, v0.3.1–v0.3.6), Phase 26 (de-adwaita, `0.3.0`), and the Phase 19 + 9 milestone (`v0.4.4`); v0.4.5 landed the Flatpak build-dependency modules, v0.5.0 the interaction tier, v0.6.0 the consumer wave, v0.7.0 the data-safety stamp, v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups (engine-authoritative shuffle, budgeted cover decodes), v0.9.2 the gate-defect wave (album-merge rendering, undo cover pruning, `.lrc` sidecar claiming), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), and v0.10.1 the Release-mint fix (issue #11). v0.10.2 fixes unknown-duration scrobble eligibility. v0.10.3 hardens import and mover recovery. See §17 and roadmap.md.)
 **Target:** Wayland-native Linux desktops (Hyprland and GNOME both first-class), GTK4 ≥ 4.14, no libadwaita (§2.4, Phase 26)
 **Language:** Rust (2024 Edition)
 **Build System:** Cargo workspace (`conservatory-core` + `vir-search` (shared) + `conservatory-podcasts` + `conservatory-audiobooks` + `conservatory-cli` + `conservatory`) / Meson wrapper for Flatpak packaging
 **License:** GNU GPL v3.0 or later (forced by the GPL libraries libmpv links, the same license chain as Belfry; see §15)
 
-> **Status note.** This is the design contract. The decisions below are settled enough to build against. As of v0.12.0 the app is a music library manager, a real player, a full podcast client, and an audiobook player: Phases 0–19 (§17) have shipped, Phase 26 replaced libadwaita with the owned stylesheet (`0.3.0`), the Phase 19 + 9 milestone shipped as `v0.4.4` (scrobbling, the waveform seek bar, drag-drop import, the full-screen Now Playing view, the local credits), v0.5.0 landed the interaction tier, v0.6.0 the consumer wave onto gtk4 0.11 and the vir-gtk widget kit, v0.7.0 the data-safety stamp (the backup and restore verbs §9 always promised), v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups, v0.9.2 the gate-defect wave (issues #7, #8, and #9 from the tracker), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), with v0.10.1 a release-automation-only fix (issue #11). The build is no longer deferred (the original deferral and its rationale are preserved in §16.1 and §17 for the record, since they are the thing to re-read if the concurrency with Atrium proves a mistake). Detail that was provisional at first draft (exact schema columns, CLI verbs, config keys) is now implemented; the `docs/` references carry the firmed-up specifics. Genuinely open decisions are collected in §16, not scattered as silent guesses.
+> **Status note.** This is the design contract. The decisions below are settled enough to build against. As of v0.13.0 the app is a music library manager, a real player, a full podcast client, and an audiobook player: Phases 0–19 (§17) have shipped, Phase 26 replaced libadwaita with the owned stylesheet (`0.3.0`), the Phase 19 + 9 milestone shipped as `v0.4.4` (scrobbling, the waveform seek bar, drag-drop import, the full-screen Now Playing view, the local credits), v0.5.0 landed the interaction tier, v0.6.0 the consumer wave onto gtk4 0.11 and the vir-gtk widget kit, v0.7.0 the data-safety stamp (the backup and restore verbs §9 always promised), v0.8.0 the blitz hardening, v0.9.0 the real-library gate and the browse interaction lane, v0.9.1 the browse follow-ups, v0.9.2 the gate-defect wave (issues #7, #8, and #9 from the tracker), and v0.10.0 the master-store browse (issue #10, the §13 facet-latency budget), with v0.10.1 a release-automation-only fix (issue #11). The build is no longer deferred (the original deferral and its rationale are preserved in §16.1 and §17 for the record, since they are the thing to re-read if the concurrency with Atrium proves a mistake). Detail that was provisional at first draft (exact schema columns, CLI verbs, config keys) is now implemented; the `docs/` references carry the firmed-up specifics. Genuinely open decisions are collected in §16, not scattered as silent guesses.
 
 ---
 
@@ -271,7 +271,9 @@ CREATE TABLE tracks (
     last_played     INTEGER,
     starred         INTEGER DEFAULT 0,
     musicbrainz_recording_id TEXT,
-    added_at        INTEGER
+    added_at        INTEGER,
+    file_size       INTEGER,            -- the file as last read; `update` skips a match (§5.5)
+    file_mtime_ns   INTEGER
 );
 
 -- Raw multi-value genres, preserved untouched for facets + search. NOT the shelving input.
@@ -471,6 +473,15 @@ Music import refuses paths that cannot be stored as UTF-8. The new rows and move
 
 Although the database owns organization, Conservatory **writes curated metadata back into the files' embedded tags** (a Calibre "embed metadata" analogue), so the files remain portable and self-describing outside the app. Write-back is a job, batched, and respects format capabilities (Vorbis comments, ID3, MP4 atoms). This is what keeps the file-ownership model from being a roach motel: you can always walk away with tagged files. People credits ride the same contract (19b-iii): Composer/Performer/Producer write to their per-format keys where the format has one (Vorbis comments and MP4 freeform carry all three multi-valued; ID3v2 reliably holds only TCOM Composer), and the database stays canonical where the format cannot.
 
+The other direction is `update`, for files retagged by Picard, Kid3, or `rsgain`. It is a dry run unless `--apply` is given, and works like this:
+
+- **Which files are read.** Each track row stores the size and modification time its file was last read with. A file that still matches is skipped; `--force` reads every selected file. Import records the state, and Conservatory's own writes move it along, unless an outside edit was still waiting.
+- **What changes.** Title, artist, album, album artist, year, track and disc number, genres, credits, ReplayGain, and the audio properties. Ratings, play counts, last-played times, stars, playlists, and shelf genres are never touched. A tag the file lacks clears nothing.
+- **Albums.** When all of an album's files carry the same new title or artist, the album row is edited in place. Otherwise only the retagged tracks move, to the matching album or to a new one that inherits the shelf genre. The year is the album's first file's, as at import.
+- **Held files.** A file that differs but has no recorded state (any library from before v0.13.0) is listed and not applied, because the database may hold the newer edit. `--force` accepts the file's tags; `embed-tags` writes the database's.
+- **Missing files** are reported and never removed. An absent library root is an error.
+- **Moves** happen only with `--organize`, through the journaled mover (§5.4). If any file cannot be moved, nothing is written.
+
 ### 5.6 Re-Import Contract
 
 Conservatory is not filesystem-canonical, so the Belfry rescan contract does not apply unchanged. The contract here is weaker and explicit: **the managed tree plus embedded tags can rebuild a library's tracks, albums, and artists**; the database-exclusive data that a re-import cannot recover is the *curated* layer (shelf-genre overrides, ratings beyond what the files' own rating tags re-seed (§7.1), play counts, starred, Perspectives, queue, podcast triage/listening state). That curated layer is what the `backup` / `restore` verbs protect (§9): a consistent `VACUUM INTO` snapshot taken through the single-writer worker and the documented replace path. Scheduled rotation and a curated-JSON export are recorded roadmap features, not shipped mechanisms. The integration suite verifies the rebuildable subset against a fixture library.
@@ -599,6 +610,7 @@ conservatory-cli import-opml|export-opml <db> <file>
 conservatory-cli audiobook import <db> <source> <root> [--move]   # a book folder, an author tree, or one m4b
 conservatory-cli audiobook set <book-id> field=value...       # author/narrator/series/sequence/...
 conservatory-cli embed-tags <db> '<expression>' --root R [--apply]  # dry-run diff by default
+conservatory-cli update <db> '<expression>' --root R [--apply]      # outside tag edits into the database; also --force, --organize (§5.5)
 conservatory-cli backup <db> <out>              # consistent DB snapshot (VACUUM INTO)
 conservatory-cli restore <db> <backup> [--force]  # validate the snapshot, replace the DB, then migrate
 ```

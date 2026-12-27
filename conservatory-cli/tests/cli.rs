@@ -627,3 +627,82 @@ fn audiobook_json_is_one_document() {
     let list = library.json(&["audiobook", "list", library.db(), "--format", "json"]);
     assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
 }
+
+#[test]
+fn update_previews_applies_and_moves_outside_edits() {
+    use conservatory_core::{TagWrite, write_track_tags};
+
+    let library = Library::new();
+    library.import();
+    let before = library.track();
+    let file = library.root.join(&before.file_path);
+    let update = |extra: &[&'static str]| -> Vec<&str> {
+        let base = [
+            "update",
+            library.db(),
+            "format:flac",
+            "--root",
+            library.root(),
+        ];
+        [&base[..], extra].concat()
+    };
+    let idle = library.json(&update(&["--format", "json"]));
+    assert_eq!(idle["unchanged"], 1);
+
+    write_track_tags(
+        &file,
+        &TagWrite {
+            title: "It's new".into(),
+            album: Some("Elsewhere".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dry = library.json(&update(&["--organize", "--format", "json"]));
+    let titles: Vec<_> = dry["changed"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .any(|c| c["field"] == "title" && c["new"] == "It's new")
+    );
+    let to = dry["moves"][0]["to"].as_str().unwrap().to_string();
+    assert!(to.contains("Elsewhere"), "{to}");
+    assert_eq!(library.track().title, before.title);
+    assert!(file.exists());
+
+    library.ok(&update(&["--apply", "--organize"]));
+    let after = library.track();
+    assert_eq!(after.title, "It's new");
+    assert_eq!(library.root.join(&after.file_path), Path::new(&to));
+    assert!(!file.exists() && Path::new(&to).is_file());
+    // The move kept the file's state, so nothing is read again.
+    assert_eq!(library.json(&update(&["--format", "json"]))["unchanged"], 1);
+
+    // The database's own write-back is not an outside edit either.
+    library.ok(&[
+        "tag",
+        "set",
+        library.db(),
+        "format:flac",
+        "title=Curated",
+        "--apply",
+    ]);
+    library.ok(&[
+        "embed-tags",
+        library.db(),
+        "format:flac",
+        "--root",
+        library.root(),
+        "--apply",
+    ]);
+    assert_eq!(library.json(&update(&["--format", "json"]))["unchanged"], 1);
+
+    fs::remove_file(&to).unwrap();
+    let gone = library.ok(&update(&["--apply"]));
+    assert!(gone.contains("missing: "), "{gone}");
+    assert_eq!(library.track().title, "Curated");
+}

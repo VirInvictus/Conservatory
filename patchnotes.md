@@ -1,5 +1,14 @@
 # Patch Notes
 
+## v0.13.0: reconcile external tag edits (2026-12-26)
+
+- **New verb:** `update <db> '<query>' --root R` brings tags edited in Picard, Kid3, or `rsgain` into the database. It shows the differences first and writes only with `--apply`. Ratings, play counts, stars, playlists, and shelf genres stay as they are. (#51)
+- Files that have not changed since they were last read are skipped without opening them. `--force` reads them all. (#51)
+- Retagging a whole album edits it in place. Retagging some of its tracks moves only those, and the new album keeps the shelf genre. A tag the file lacks never clears a value. (#51)
+- `--organize` also moves the affected files, with the same preview and `organize --undo` as any other move. If a file cannot be moved, nothing is written. (#51)
+- Missing files are listed and never removed. (#51)
+- **Existing libraries:** no file state is recorded yet, so the first `update` lists files that differ from the database as held and leaves them alone. Pass `--force` to take the files' tags, or run `embed-tags` to write the database's. New imports are recorded from the start. (#51)
+
 ## v0.12.0: make CLI output and exit codes scriptable (2026-12-26)
 
 - Every JSON output is now valid, whatever is in a title or path. `waveform --json` and `audiobook import --format json` print one array per run, where they used to print one object per item, and a query without matches prints `[]`. `podcast refresh` JSON adds the show title and the error. (#45)

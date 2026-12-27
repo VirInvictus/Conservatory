@@ -6,7 +6,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Language-Rust-blue" alt="Language: Rust"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/GTK-4.14%2B-4a86cf" alt="GTK 4.14+">
-  <img src="https://img.shields.io/badge/status-v0.11.0%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.11.0, in development">
+  <img src="https://img.shields.io/badge/status-v0.11.1%20%C2%B7%20in%20development-brightgreen" alt="Status: v0.11.1, in development">
 </p>
 
 ---
@@ -158,7 +158,7 @@ Five workspace crates, plus the shared `vir-search` and `vir-gtk` libraries cons
 
 ## Project status
 
-**v0.11.0. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
+**v0.11.1. A music library manager, a real player, a full podcast client, and an audiobook player in one app, in development toward the daily-driver bar.** The managed tree is laid out as `Music/ | Podcasts/ | Audiobooks/` under the library root.
 
 Shipped, by phase (the [roadmap](roadmap.md) carries the sub-phase detail, the [patchnotes](patchnotes.md) the per-release notes):
 
@@ -205,6 +205,7 @@ Not built yet: the 1.0 endgame. The real-library verification session has run (t
 - **0.10.11, desktop lifecycle and spectrum:** Browse keeps a bounded cover cache, Now Playing clears at queue end, and the spectrum rests when playback stops. Preferences shows settings the app uses.
 - **0.10.12, verified moves:** Replaying or undoing a move checks that a file is the one the job moved, not just one with the same path and size. Undo leaves replaced files alone and names them.
 - **0.11.0, honest verification:** `verify` separates files it could not check from corrupt ones, with its own exit status. `--strict` ties results to the SHA-256 of the checked bytes, and `--manifest` exports them as JSON.
+- **0.11.1, smaller modules:** The browse window and the command line are split by area. Nothing changes in use.
 
 ## Documentation
 

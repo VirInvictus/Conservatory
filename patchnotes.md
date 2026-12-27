@@ -1,5 +1,9 @@
 # Patch Notes
 
+## v0.11.1: split the window and CLI into focused modules (2026-12-26)
+
+- The browse window and the command line are now split into modules by area, from two files of about 7,000 lines each. No file in either split exceeds 1,400 lines. This is a pure move: the interface, verbs, flags, output, and exit statuses are unchanged. (#47)
+
 ## v0.11.0: separate verification failures from audio corruption (2026-12-26)
 
 - `verify` calls a file corrupt only when a decoder ran and rejected its audio. A missing or unreadable file, a missing or crashed decoder, a timeout, and a file that changed mid-check are reported separately and never cached. Previously, a decoder that disappeared or failed to start marked files as corrupt. (#65)

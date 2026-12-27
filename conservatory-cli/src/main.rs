@@ -3077,15 +3077,25 @@ async fn run_organize(
     }
 
     if let Some(job_id) = undo {
-        mover::undo(&worker, &pool, job_id)
-            .await
-            .with_context(|| format!("undoing job {job_id}"))?;
+        // Files undo refuses to touch do not stop the rest, so the reverted
+        // albums still need their covers before the error is reported.
+        let held = match mover::undo(&worker, &pool, job_id).await {
+            Err(e @ conservatory_core::errors::Error::UndoHeld(_)) => Some(e),
+            other => {
+                other.with_context(|| format!("undoing job {job_id}"))?;
+                None
+            }
+        };
         // Covers are not journaled (Phase 5d, idempotent), so undo must resync
         // them back like apply does; otherwise the reverted album folder loses
         // its cover and cover_path goes stale.
         let covers = resync_album_covers(&worker, &pool, &root)
             .await
             .context("resyncing covers")?;
+        if let Some(e) = held {
+            worker.shutdown_ack().await.context("shutdown ack")?;
+            return Err(e).with_context(|| format!("undoing job {job_id}"));
+        }
         match format {
             Format::Json => println!("{{\"undid\":{job_id},\"covers\":{covers}}}"),
             _ => println!(
@@ -3653,7 +3663,11 @@ fn diff_fields(cur: &TrackDraft, target: &TagWrite) -> Vec<String> {
 }
 
 fn embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) -> Result<()> {
-    let pool = ReadPool::new(db, 3).context("opening read pool")?;
+    block_on(run_embed_tags(db, query, root, apply))
+}
+
+async fn run_embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) -> Result<()> {
+    let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let ids = resolve_selector(&pool, &query)?;
     if ids.is_empty() {
         println!("no tracks match {query:?}");
@@ -3665,6 +3679,13 @@ fn embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) -> Result<
         writeback_rows(&conn, &ids).context("reading write-back rows")?
     };
 
+    // The files are the target here; the worker only keeps the move journal
+    // aware of the rewrite, so a dry run opens nothing for writing.
+    let worker = if apply {
+        Some(spawn_worker(db).context("spawning worker")?)
+    } else {
+        None
+    };
     let (mut changed, mut written, mut errors) = (0usize, 0usize, 0usize);
     for r in &rows {
         let path = root.join(&r.file_path);
@@ -3683,9 +3704,12 @@ fn embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) -> Result<
         if diffs.is_empty() {
             continue;
         }
-        if apply {
+        if let Some(worker) = &worker {
             match write_track_tags(&path, &target) {
-                Ok(()) => written += 1,
+                Ok(()) => {
+                    refresh_move_identity(worker, &pool, &path).await;
+                    written += 1;
+                }
                 Err(e) => {
                     eprintln!("  ! {}: {e}", path.display());
                     errors += 1;
@@ -3698,6 +3722,9 @@ fn embed_tags(db: PathBuf, query: String, root: PathBuf, apply: bool) -> Result<
                 println!("    {d}");
             }
         }
+    }
+    if let Some(worker) = worker {
+        worker.shutdown_ack().await.context("shutdown ack")?;
     }
     let err_note = if errors > 0 {
         format!(", {errors} error(s)")
@@ -3771,7 +3798,9 @@ async fn run_replaygain_scan(
         let files: Vec<PathBuf> = group.iter().map(|(_, fp)| root.join(fp)).collect();
         scan_album_files(&files, target_lufs).context("running rsgain")?;
         for (track_id, fp) in group {
-            let (track_gain, album_gain) = replaygain_from_file(&root.join(fp))?;
+            let path = root.join(fp);
+            refresh_move_identity(&worker, &pool, &path).await;
+            let (track_gain, album_gain) = replaygain_from_file(&path)?;
             worker
                 .set_track_replaygain(*track_id, track_gain, album_gain)
                 .await
@@ -4562,6 +4591,7 @@ async fn run_apestrip(
         return Ok(());
     }
 
+    let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let worker = spawn_worker(db).context("spawning worker")?;
     let now = Utc::now().timestamp();
     let mut stripped = 0usize;
@@ -4584,6 +4614,7 @@ async fn run_apestrip(
         }
         match commit_strip(&root.join(fp), &plan.stripped) {
             Ok(()) => {
+                refresh_move_identity(&worker, &pool, &root.join(fp)).await;
                 println!("stripped {fp}");
                 stripped += 1;
             }
@@ -4600,6 +4631,18 @@ async fn run_apestrip(
     Ok(())
 }
 
+/// Tell the move journal that we just rewrote a managed file. The rewrite has
+/// already succeeded, so a failure only costs a later undo and is a warning.
+async fn refresh_move_identity(
+    worker: &conservatory_core::db::WorkerHandle,
+    pool: &ReadPool,
+    path: &Path,
+) {
+    if let Err(e) = mover::refresh_identity(worker, pool, path).await {
+        eprintln!("warning: {}: move journal not updated: {e}", path.display());
+    }
+}
+
 async fn run_apestrip_undo(db: PathBuf, root: PathBuf) -> Result<()> {
     let rows = {
         let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
@@ -4611,6 +4654,7 @@ async fn run_apestrip_undo(db: PathBuf, root: PathBuf) -> Result<()> {
         return Ok(());
     }
 
+    let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let worker = spawn_worker(db).context("spawning worker")?;
     let mut restored = 0usize;
     let mut skipped = 0usize;
@@ -4649,6 +4693,7 @@ async fn run_apestrip_undo(db: PathBuf, root: PathBuf) -> Result<()> {
         match write_atomic_plain(&abs, &restored_bytes) {
             Ok(()) => {
                 let _ = worker.delete_ape_strip(row.file_path.clone()).await;
+                refresh_move_identity(&worker, &pool, &abs).await;
                 println!("restored {}", row.file_path);
                 restored += 1;
             }

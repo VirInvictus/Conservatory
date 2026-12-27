@@ -1,17 +1,19 @@
 //! Crash-safe file mover (spec §5.4, docs/mover.md, roadmap Phase 2c).
 //!
 //! Moving the user's files is the headline risk: a move bug damages a real
-//! library (CLAUDE.md hard rule). Every relocation is a journaled **job** with a
+//! library (AGENTS.md hard rule). Every relocation is a journaled **job** with a
 //! dry-run preview, an undo journal written *before* any file is touched, and
 //! crash-safe roll-forward replay on restart. The journal lives in SQLite
 //! (migration `0002`, written through the single-writer worker); the file I/O
 //! itself runs off the worker.
 //!
 //! The engine layers are: [`fsops`] (the idempotent per-file primitive),
+//! [`identity`] (the evidence that a file is the one a move carries),
 //! [`journal`] (the DB ledger), and the orchestration in this module
 //! ([`plan`] / [`apply`] / [`undo`] / [`recover`]).
 
 pub mod fsops;
+pub mod identity;
 pub mod journal;
 pub mod managed_path;
 
@@ -20,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use crate::db::{ReadPool, TrackRenderRow, WorkerHandle};
 use crate::errors::{Error, Result};
-use crate::mover::journal::{JobState, MoveJobRow, OpState};
+use crate::mover::fsops::Step;
+use crate::mover::identity::FileIdentity;
+use crate::mover::journal::{JobState, MoveJobRow, MoveOpRow, OpState};
 use crate::path_template::{PathTemplate, TrackFields, find_collisions};
 
 /// Whether a job consumes its sources (`Move`) or leaves them in place (`Copy`).
@@ -264,6 +268,12 @@ pub async fn cancel(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Resu
 
 /// Undo a job: revert each `done` operation in reverse, then mark the job
 /// `undone`. Idempotent.
+///
+/// A file that is missing, was replaced since the job ran, or whose original
+/// path is now taken is left where it is, along with its DB path. The rest of
+/// the job is still reverted, and the call returns [`Error::UndoHeld`] naming
+/// each held file. The job keeps its state, so a later undo picks up only what
+/// was held.
 pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result<()> {
     let job = read_job(pool, job_id)?;
     if job.state == JobState::Undone {
@@ -276,15 +286,30 @@ pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result
     };
     ops.reverse();
 
+    let mut held: Vec<(PathBuf, String)> = Vec::new();
+    let mut held_dirs: HashSet<PathBuf> = HashSet::new();
     for op in &ops {
         if op.state != OpState::Done {
             continue;
         }
         let src = PathBuf::from(&op.src_path);
         let dst = PathBuf::from(&op.dst_path);
-        tokio::task::spawn_blocking(move || fsops::revert(&src, &dst, mode))
-            .await
-            .map_err(|e| Error::Move(format!("undo task failed to run: {e}")))??;
+        match run_step(worker, op, &op.dst_path, move |id| {
+            fsops::revert_step(&src, &dst, mode, id)
+        })
+        .await
+        {
+            Ok(_) => {}
+            Err(Error::Io(e))
+                if fsops::is_refusal(&e) || e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                tracing::warn!(target: "conservatory::io", job = job_id, error = %e, "mover: undo left a file in place");
+                held_dirs.extend(Path::new(&op.dst_path).parent().map(Path::to_path_buf));
+                held.push((PathBuf::from(&op.dst_path), e.to_string()));
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
         worker
             .revert_operation(
                 op.id,
@@ -296,7 +321,9 @@ pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result
             )
             .await?;
     }
-    worker.set_job_state(job_id, JobState::Undone).await?;
+    if held.is_empty() {
+        worker.set_job_state(job_id, JobState::Undone).await?;
+    }
 
     // The destination folders this revert just emptied may hold canonical
     // cover files the post-move resync wrote (covers are deliberately not
@@ -313,6 +340,7 @@ pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result
             continue;
         }
         if let Some(dir) = Path::new(&op.dst_path).parent()
+            && !held_dirs.contains(dir)
             && let Ok(rel) = dir.strip_prefix(root)
             && !rel.as_os_str().is_empty()
         {
@@ -327,6 +355,65 @@ pub async fn undo(worker: &WorkerHandle, pool: &ReadPool, job_id: i64) -> Result
             error = %e,
             "mover: abandoned-cover prune failed; the revert itself is complete"
         );
+    }
+    if held.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::UndoHeld(held))
+    }
+}
+
+/// Run one file operation off the async threads. When it needs a digest on
+/// record, hash `carried` (the path holding the operation's file), journal the
+/// result, and only then let the operation copy or delete anything.
+async fn run_step(
+    worker: &WorkerHandle,
+    op: &MoveOpRow,
+    carried: &str,
+    step: impl Fn(Option<&FileIdentity>) -> std::io::Result<Step> + Clone + Send + 'static,
+) -> Result<Option<FileIdentity>> {
+    let mut identity = op.identity.clone();
+    for _ in 0..=fsops::DIGEST_ATTEMPTS {
+        let (step, id) = (step.clone(), identity.clone());
+        match blocking(move || step(id.as_ref())).await? {
+            Step::Done(id) => return Ok(id),
+            Step::NeedsDigest => {
+                let path = PathBuf::from(carried);
+                let id = blocking(move || FileIdentity::with_digest(&path)).await?;
+                worker.record_operation_identity(op.id, id.clone()).await?;
+                identity = Some(id);
+            }
+        }
+    }
+    Err(Error::Io(fsops::unstable(Path::new(carried))))
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
+    Ok(tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Move(format!("file task failed to run: {e}")))??)
+}
+
+/// Bring the journal up to date after Conservatory itself rewrote the managed
+/// file at `path` (absolute), so a later undo still recognises it. Call it only
+/// after our own writes: an outside edit must stay visible to undo as a change.
+/// A file no journaled move put there needs nothing.
+pub async fn refresh_identity(worker: &WorkerHandle, pool: &ReadPool, path: &Path) -> Result<()> {
+    let ops = {
+        let conn = pool.open()?;
+        journal::operations_at(&conn, &path.to_string_lossy())?
+    };
+    for op in ops {
+        let Some(old) = op.identity else { continue };
+        let path = path.to_path_buf();
+        let id = blocking(move || match old.sha256 {
+            Some(_) => FileIdentity::with_digest(&path),
+            None => FileIdentity::stat(&path),
+        })
+        .await?;
+        worker.record_operation_identity(op.id, id).await?;
     }
     Ok(())
 }
@@ -351,9 +438,10 @@ async fn drive_job(worker: &WorkerHandle, pool: &ReadPool, job: &MoveJobRow) -> 
         }
         let src = PathBuf::from(&op.src_path);
         let dst = PathBuf::from(&op.dst_path);
-        tokio::task::spawn_blocking(move || fsops::relocate(&src, &dst, mode))
-            .await
-            .map_err(|e| Error::Move(format!("move task failed to run: {e}")))??;
+        let identity = run_step(worker, &op, &op.src_path, move |id| {
+            fsops::relocate_step(&src, &dst, mode, id)
+        })
+        .await?;
         worker
             .complete_operation(
                 op.id,
@@ -362,6 +450,7 @@ async fn drive_job(worker: &WorkerHandle, pool: &ReadPool, job: &MoveJobRow) -> 
                 op.book_id,
                 op.db_old_path,
                 op.db_new_path,
+                identity,
             )
             .await?;
     }

@@ -17,6 +17,7 @@ use crate::db::models::{
 };
 use crate::edit::{AlbumEdit, TrackEdit};
 use crate::errors::Result;
+use crate::mover::identity::FileIdentity;
 use crate::mover::journal::JobState;
 use crate::mover::{MoveKind, MoveMode, MoveOp};
 
@@ -173,6 +174,15 @@ pub(crate) enum Command {
         book_id: Option<i64>,
         db_old_path: Option<String>,
         db_new_path: Option<String>,
+        identity: Option<FileIdentity>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+
+    /// Record the file a move operation carries (its digest before a copy, or
+    /// its new state after Conservatory edits it).
+    RecordOperationIdentity {
+        op_id: i64,
+        identity: FileIdentity,
         reply: oneshot::Sender<Result<()>>,
     },
 
@@ -743,6 +753,7 @@ impl Command {
             Self::LinkTrackCredit { .. } => "link_track_credit",
             Self::CreateMoveJob { .. } => "create_move_job",
             Self::CompleteOperation { .. } => "complete_operation",
+            Self::RecordOperationIdentity { .. } => "record_operation_identity",
             Self::RevertOperation { .. } => "revert_operation",
             Self::SetJobState { .. } => "set_job_state",
             Self::SavePerspective { .. } => "save_perspective",

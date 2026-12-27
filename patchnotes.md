@@ -1,5 +1,12 @@
 # Patch Notes
 
+## v0.10.12: verify file identity before replaying or undoing moves (2026-12-26)
+
+- The mover identifies files by more than a path and a length before it finishes, repeats, or undoes a move. Each journaled operation records the file it carries, plus a SHA-256 once it has to copy bytes. An interrupted move between filesystems no longer mistakes a different file of the same size for its finished copy and deletes the source. Moves within one filesystem still never read file contents. (#64)
+- Undo never overwrites a file at the original path, and deletes a copy only when it holds the bytes the job wrote. A file that was replaced, edited by another program after a copy, or is missing stays where it is and is listed by name. The rest of the job is still undone, and running the undo again picks up only what was held. Tags, ReplayGain, and APE strips written by Conservatory do not count as outside edits. (#64)
+- Copies between filesystems are read back and compared before the source is removed. On a filesystem that cannot place a file without risking an overwrite, the move stops instead. (#64)
+- Jobs journaled by earlier versions carry no such record. Undoing them still works when nothing would be overwritten or lost; an interrupted one whose source is already gone is refused, and `organize --cancel-job` clears it. (#64)
+
 ## v0.10.11: fix desktop lifecycle and spectrum rendering (2026-12-21)
 
 - Browse decodes covers in short idle slices and caches recent covers by size. Reordering a playlist releases the dialog on close, accepts Escape, and logs failed moves. Saving or deleting an EQ preset updates the open picker. The playing glyph survives library refreshes, and full-screen Now Playing clears at queue end. (#40)

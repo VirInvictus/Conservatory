@@ -25,6 +25,7 @@ use crate::db::models::{
 use crate::db::{connection, migrations, probe, reads, writes};
 use crate::edit::{AlbumEdit, TrackEdit};
 use crate::errors::{Error, Result};
+use crate::mover::identity::FileIdentity;
 use crate::mover::journal::{self, JobState};
 use crate::mover::{MoveKind, MoveMode, MoveOp};
 
@@ -270,7 +271,8 @@ impl WorkerHandle {
         .await
     }
 
-    /// Mark an operation done and apply its DB path update.
+    /// Mark an operation done and apply its DB path update. `identity` is the
+    /// file as it now sits at the destination.
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_operation(
         &self,
@@ -280,6 +282,7 @@ impl WorkerHandle {
         book_id: Option<i64>,
         db_old_path: Option<String>,
         db_new_path: Option<String>,
+        identity: Option<FileIdentity>,
     ) -> Result<()> {
         self.dispatch(|reply| Command::CompleteOperation {
             op_id,
@@ -288,6 +291,21 @@ impl WorkerHandle {
             book_id,
             db_old_path,
             db_new_path,
+            identity,
+            reply,
+        })
+        .await
+    }
+
+    /// Record the file a move operation carries.
+    pub async fn record_operation_identity(
+        &self,
+        op_id: i64,
+        identity: FileIdentity,
+    ) -> Result<()> {
+        self.dispatch(|reply| Command::RecordOperationIdentity {
+            op_id,
+            identity,
             reply,
         })
         .await
@@ -1257,6 +1275,7 @@ fn handle(conn: &mut Connection, command: Command) {
             book_id,
             db_old_path,
             db_new_path,
+            identity,
             reply,
         } => {
             let _ = reply.send(journal::complete_operation(
@@ -1267,7 +1286,15 @@ fn handle(conn: &mut Connection, command: Command) {
                 book_id,
                 db_old_path.as_deref(),
                 db_new_path.as_deref(),
+                identity.as_ref(),
             ));
+        }
+        Command::RecordOperationIdentity {
+            op_id,
+            identity,
+            reply,
+        } => {
+            let _ = reply.send(journal::record_identity(conn, op_id, &identity));
         }
         Command::RevertOperation {
             op_id,

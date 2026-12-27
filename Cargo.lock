@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "conservatory"
-version = "0.10.11"
+version = "0.10.12"
 dependencies = [
  "chrono",
  "conservatory-audiobooks",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "conservatory-audiobooks"
-version = "0.10.11"
+version = "0.10.12"
 dependencies = [
  "chrono",
  "conservatory-core",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "conservatory-cli"
-version = "0.10.11"
+version = "0.10.12"
 dependencies = [
  "anyhow",
  "chrono",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "conservatory-core"
-version = "0.10.11"
+version = "0.10.12"
 dependencies = [
  "chrono",
  "image",
@@ -670,6 +670,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -683,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "conservatory-podcasts"
-version = "0.10.11"
+version = "0.10.12"
 dependencies = [
  "ammonia",
  "chrono",

@@ -51,6 +51,7 @@ serde_json = { workspace = true }
 # Phase 9c: the Last.fm `api_sig` MD5 signing (RustCrypto). Last.fm authenticates
 # every request with an MD5 over the sorted params + the shared secret.
 md-5 = { workspace = true }
+sha2 = { workspace = true }
 
 vir-search = { git = "https://github.com/VirInvictus/vir-search.git" }
 

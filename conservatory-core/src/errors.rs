@@ -39,6 +39,11 @@ pub enum Error {
     #[error("move refused: {} conflict(s); refusing to move (run a dry-run plan to inspect)", .0.len())]
     MoveRefused(Vec<crate::mover::Conflict>),
 
+    /// An undo reverted what it could prove was its own and left these files
+    /// (path, reason) in place. The job stays undoable.
+    #[error("undo left {} file(s) in place:{}", .0.len(), held_lines(.0))]
+    UndoHeld(Vec<(std::path::PathBuf, String)>),
+
     #[error("backup: {0}")]
     Backup(String),
 
@@ -65,6 +70,10 @@ pub enum Error {
 
     #[error("credential store error: {0}")]
     Credentials(String),
+}
+
+fn held_lines(held: &[(std::path::PathBuf, String)]) -> String {
+    held.iter().map(|(_, why)| format!("\n  {why}")).collect()
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

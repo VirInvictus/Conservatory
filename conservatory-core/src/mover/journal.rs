@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::errors::{Error, Result};
+use crate::mover::identity::FileIdentity;
 use crate::mover::{MoveKind, MoveMode, MoveOp};
 
 /// Lifecycle of a move job.
@@ -93,6 +94,10 @@ pub struct MoveOpRow {
     pub db_old_path: Option<String>,
     pub db_new_path: Option<String>,
     pub state: OpState,
+    /// The file this operation carries: its source until the operation is done,
+    /// its destination after. `None` for an operation journaled before
+    /// migration 0023.
+    pub identity: Option<FileIdentity>,
 }
 
 // --- Writes (single writer, via the worker) ---
@@ -137,11 +142,15 @@ pub(crate) fn insert_job(
     for (i, op) in ops.iter().enumerate() {
         let src = op.src.to_string_lossy();
         let dst = op.dst.to_string_lossy();
+        // Best-effort: a source that cannot be read here fails the move itself,
+        // where the caller sees it.
+        let identity = FileIdentity::stat(&op.src).ok();
         tx.execute(
             "INSERT INTO move_operations
                 (job_id, seq, track_id, album_id, book_id,
-                 src_path, dst_path, db_old_path, db_new_path, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 src_path, dst_path, db_old_path, db_new_path, state,
+                 file_size, file_mtime_ns, file_ino, file_btime_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 job_id,
                 i as i64,
@@ -153,14 +162,31 @@ pub(crate) fn insert_job(
                 op.db_old,
                 op.db_new,
                 OpState::Pending.as_str(),
+                identity.as_ref().map(|i| i.size),
+                identity.as_ref().map(|i| i.mtime_ns),
+                identity.as_ref().map(|i| i.ino),
+                identity.as_ref().and_then(|i| i.btime_ns),
             ],
         )?;
     }
     Ok(job_id)
 }
 
+/// Record the file an operation carries, replacing what was there.
+pub(crate) fn record_identity(conn: &Connection, op_id: i64, id: &FileIdentity) -> Result<()> {
+    conn.execute(
+        "UPDATE move_operations
+         SET file_size = ?2, file_mtime_ns = ?3, file_ino = ?4,
+             file_btime_ns = ?5, file_sha256 = ?6
+         WHERE id = ?1",
+        params![op_id, id.size, id.mtime_ns, id.ino, id.btime_ns, id.sha256],
+    )?;
+    Ok(())
+}
+
 /// Mark an operation `done` and apply the DB path it implies, in one
 /// transaction: the move's `from` path is `db_old`, its `to` path is `db_new`.
+/// `identity` is the file as it now sits at the destination.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_operation(
     conn: &mut Connection,
@@ -170,12 +196,16 @@ pub(crate) fn complete_operation(
     book_id: Option<i64>,
     db_old_path: Option<&str>,
     db_new_path: Option<&str>,
+    identity: Option<&FileIdentity>,
 ) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
         "UPDATE move_operations SET state = ?2 WHERE id = ?1",
         params![op_id, OpState::Done.as_str()],
     )?;
+    if let Some(identity) = identity {
+        record_identity(&tx, op_id, identity)?;
+    }
     let job_id = op_job_id(&tx, op_id)?;
     apply_db_path(
         &tx,
@@ -477,14 +507,25 @@ pub fn get_job(conn: &Connection, job_id: i64) -> Result<Option<MoveJobRow>> {
 
 /// A job's operations in `seq` order.
 pub fn job_operations(conn: &Connection, job_id: i64) -> Result<Vec<MoveOpRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, seq, track_id, album_id, book_id,
-                src_path, dst_path, db_old_path, db_new_path, state
-         FROM move_operations WHERE job_id = ?1 ORDER BY seq",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OP_COLUMNS} FROM move_operations WHERE job_id = ?1 ORDER BY seq"
+    ))?;
     let rows = stmt.query_map(params![job_id], row_to_op)?;
     rows.map(|r| r?).collect()
 }
+
+/// The applied operations that put a file at `dst_path` (absolute).
+pub fn operations_at(conn: &Connection, dst_path: &str) -> Result<Vec<MoveOpRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {OP_COLUMNS} FROM move_operations WHERE dst_path = ?1 AND state = 'done'"
+    ))?;
+    let rows = stmt.query_map(params![dst_path], row_to_op)?;
+    rows.map(|r| r?).collect()
+}
+
+const OP_COLUMNS: &str = "id, seq, track_id, album_id, book_id,
+    src_path, dst_path, db_old_path, db_new_path, state,
+    file_size, file_mtime_ns, file_ino, file_btime_ns, file_sha256";
 
 // The row mappers return `rusqlite::Result<Result<Row>>`: the outer is a query
 // error, the inner an enum-parse error. The callers flatten with `r?`.
@@ -516,6 +557,24 @@ fn row_to_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MoveOpRow>> {
             db_old_path: row.get("db_old_path")?,
             db_new_path: row.get("db_new_path")?,
             state: OpState::parse(&state)?,
+            identity: row_to_identity(row)?,
         })
     })())
+}
+
+fn row_to_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<FileIdentity>> {
+    let (Some(size), Some(mtime_ns), Some(ino)) = (
+        row.get("file_size")?,
+        row.get("file_mtime_ns")?,
+        row.get("file_ino")?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(FileIdentity {
+        size,
+        mtime_ns,
+        ino,
+        btime_ns: row.get("file_btime_ns")?,
+        sha256: row.get("file_sha256")?,
+    }))
 }

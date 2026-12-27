@@ -299,20 +299,44 @@ async fn search_resolves_saved_perspectives_and_reports_valid_formats() {
 }
 
 #[test]
-fn verify_reports_the_fixture_or_the_missing_decoder() {
+fn verify_separates_unchecked_files_from_corrupt_ones() {
     let library = Library::new();
     library.import();
-    let result = library.run(&["verify", library.db(), SELECT, "--root", library.root()]);
+    let base = ["verify", library.db(), SELECT, "--root", library.root()];
+    let verify = |extra: &[&str]| library.run(&[&base[..], extra].concat());
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let manifest = library.sandbox.path().join("manifest.json");
+    let manifest_arg = library.path(&manifest);
+
+    let first = verify(&["--strict", "--manifest", manifest_arg]);
+    let written: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(written["scope"]["selected"], 1);
+    let refused = verify(&["--manifest", manifest_arg]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("already exists"));
+
+    let file = library.root.join(library.track().file_path);
     if Command::new("flac").arg("--version").output().is_ok() {
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+        assert_eq!(written["files"][0]["outcome"], "ok");
+        assert!(text(&verify(&["--strict"]).stdout).contains("1 by receipt"));
+
+        let data = fs::read(&file).unwrap();
+        fs::write(&file, &data[..data.len() / 2]).unwrap();
+        let corrupt = verify(&["--verbose"]);
+        assert_eq!(corrupt.status.code(), Some(1));
+        assert!(text(&corrupt.stdout).contains("CORRUPT\t"));
     } else {
-        assert!(!result.status.success(), "verify needs the FLAC decoder");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("flac"));
+        assert_eq!(first.status.code(), Some(3));
+        assert!(text(&first.stderr).contains("flac not found"));
     }
+
+    fs::remove_file(&file).unwrap();
+    let missing = verify(&[]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(text(&missing.stdout).contains("0 corrupt"));
+    assert!(text(&missing.stdout).contains("partial: 1 of 1"));
+    assert!(text(&missing.stderr).contains("not verified (missing)"));
 }
 
 #[test]

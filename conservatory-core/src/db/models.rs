@@ -387,18 +387,26 @@ pub struct ListeningSession {
 }
 
 /// One row of the `verify_results` cache (Phase 8a): a file's integrity verdict
-/// plus the size/mtime it had when checked, so a re-verify can skip an unchanged
-/// file. Path-keyed (library-relative), media-agnostic. `checked_at`, `file_size`,
-/// and `file_mtime` are plain unix-second / byte counts (not `DateTime`, to keep
-/// the staleness comparison a cheap integer equality against `fs::metadata`).
+/// plus the file metadata and decoder it rests on, so a re-verify can skip an
+/// unchanged file. Path-keyed (library-relative), media-agnostic. `checked_at`,
+/// `file_size`, and the times are plain integers (not `DateTime`, to keep the
+/// staleness comparison a cheap equality against `fs::metadata`). The optional
+/// fields are `None` on rows from before migration 0024, which never match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifyResultRow {
     pub file_path: String,
     pub file_size: i64,
     pub file_mtime: i64,
+    pub file_mtime_ns: Option<i64>,
+    pub file_ctime_ns: Option<i64>,
     pub verdict: crate::verify::VerifyVerdict,
     pub detail: Option<String>,
     pub checked_at: i64,
+    pub tool: Option<String>,
+    pub tool_version: Option<String>,
+    pub profile: Option<String>,
+    /// SHA-256 of the checked bytes. Present only when receipts were requested.
+    pub sha256: Option<String>,
 }
 
 /// One queued "listen" awaiting submission (Phase 9a, `scrobble_outbox`). The

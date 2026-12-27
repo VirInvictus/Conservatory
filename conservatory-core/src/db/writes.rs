@@ -1982,14 +1982,21 @@ pub(crate) fn upsert_verify_results(conn: &mut Connection, rows: &[VerifyResultR
     for r in rows {
         tx.execute(
             "INSERT INTO verify_results
-                 (file_path, file_size, file_mtime, verdict, detail, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (file_path, file_size, file_mtime, verdict, detail, checked_at,
+                  file_mtime_ns, file_ctime_ns, tool, tool_version, profile, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(file_path) DO UPDATE SET
-                 file_size  = excluded.file_size,
-                 file_mtime = excluded.file_mtime,
-                 verdict    = excluded.verdict,
-                 detail     = excluded.detail,
-                 checked_at = excluded.checked_at",
+                 file_size     = excluded.file_size,
+                 file_mtime    = excluded.file_mtime,
+                 verdict       = excluded.verdict,
+                 detail        = excluded.detail,
+                 checked_at    = excluded.checked_at,
+                 file_mtime_ns = excluded.file_mtime_ns,
+                 file_ctime_ns = excluded.file_ctime_ns,
+                 tool          = excluded.tool,
+                 tool_version  = excluded.tool_version,
+                 profile       = excluded.profile,
+                 sha256        = excluded.sha256",
             params![
                 r.file_path,
                 r.file_size,
@@ -1997,6 +2004,12 @@ pub(crate) fn upsert_verify_results(conn: &mut Connection, rows: &[VerifyResultR
                 r.verdict.as_str(),
                 r.detail,
                 r.checked_at,
+                r.file_mtime_ns,
+                r.file_ctime_ns,
+                r.tool,
+                r.tool_version,
+                r.profile,
+                r.sha256,
             ],
         )?;
     }

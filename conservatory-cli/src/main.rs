@@ -14,12 +14,12 @@ use conservatory_core::backup;
 use conservatory_core::db::fixtures::{self, FixtureScale};
 use conservatory_core::db::{
     ApeStripRow, Connection, MediaKind, PlaylistKind, PlaylistOrder, ReadPool, ResamplerQuality,
-    SearchRow, SqlParam, VerifyResultRow, ape_strips, audit_album_rows, audit_track_rows,
-    dedup_rows, fts_rank, get_album, get_episode, get_playlist, get_show_settings, get_track,
-    library_counts, list_perspectives, list_playlists, load_queue, ordered_track_ids,
-    playlist_rows, probe_read, read_playback_state, read_verify_results, search_rows,
-    search_track_ids, spawn_worker, static_playlist_track_ids, stats_genre_rows, stats_track_rows,
-    track_credits, track_id_by_path, track_metadata, track_render_rows, writeback_rows,
+    SearchRow, SqlParam, ape_strips, audit_album_rows, audit_track_rows, dedup_rows, fts_rank,
+    get_album, get_episode, get_playlist, get_show_settings, get_track, library_counts,
+    list_perspectives, list_playlists, load_queue, ordered_track_ids, playlist_rows, probe_read,
+    read_playback_state, read_verify_results, search_rows, search_track_ids, spawn_worker,
+    static_playlist_track_ids, stats_genre_rows, stats_track_rows, track_credits, track_id_by_path,
+    track_metadata, track_render_rows, writeback_rows,
 };
 use conservatory_core::mover::{self, MoveKind, MoveMode, journal, organize_ops};
 use conservatory_core::search::{
@@ -27,16 +27,16 @@ use conservatory_core::search::{
 };
 use conservatory_core::{
     AlbumEdit, Assignment, AuditOptions, AuditReport, DEFAULT_TARGET_LUFS, DedupOptions,
-    DuplicateReport, Field, GenreVocab, ImportOptions, ImportReport, LibraryStats, M3uTrack,
-    PathTemplate, PlayableItem, PlaybackConfig, SleepMode, StripPlan, TagWrite, TrackDraft,
-    TrackEdit, TrackFields, VerifyVerdict, any_path_affecting, build_af_chain, build_album_edit,
-    build_m3u, build_track_edit, commit_strip, compute_accent, compute_stats, envelope_for,
-    ffmpeg_available, find_collisions, find_cover_bytes, find_duplicates, flac_available,
-    format_size, genres_assignment, import_folder, locate_ape, parse_assignment, parse_m3u,
-    plan_strip, read_track, replace_in, replaygain_from_file, resolve_album,
-    resolve_episode_profile, resolve_music_profile, restore_bytes, resync_album_covers,
-    rsgain_available, run_audit, scan_album_files, sync_album_cover, verify_files,
-    write_atomic_plain, write_track_tags,
+    DuplicateReport, Evidence, Field, FileReport, GenreVocab, ImportOptions, ImportReport,
+    LibraryStats, M3uTrack, Outcome, PathTemplate, PlayableItem, PlaybackConfig, SleepMode,
+    StripPlan, TagWrite, TrackDraft, TrackEdit, TrackFields, VerifyOptions, VerifyVerdict,
+    any_path_affecting, build_af_chain, build_album_edit, build_m3u, build_track_edit,
+    commit_strip, compute_accent, compute_stats, envelope_for, ffmpeg_available, find_collisions,
+    find_cover_bytes, find_duplicates, format_size, genres_assignment, import_folder, locate_ape,
+    parse_assignment, parse_m3u, plan_strip, read_track, replace_in, replaygain_from_file,
+    resolve_album, resolve_episode_profile, resolve_music_profile, restore_bytes,
+    resync_album_covers, rsgain_available, run_audit, scan_album_files, sync_album_cover,
+    verify_selection, write_atomic_plain, write_track_tags,
 };
 #[cfg(feature = "audiobooks")]
 use vir_search::parse::parse;
@@ -258,9 +258,13 @@ enum Command {
     },
 
     /// Decode-verify the matched tracks via `flac -t` / `ffmpeg`, classifying each
-    /// CORRUPT / SUSPECT / METADATA / OK (Phase 8a). Caches the verdict by
-    /// path+size/mtime so a re-run skips unchanged files. Exits non-zero only when
-    /// CORRUPT files exist (scriptable in a cron/backup hook).
+    /// CORRUPT / SUSPECT / METADATA / OK. A file that could not be checked
+    /// (missing, unreadable, no decoder, timeout) is reported as that, never as
+    /// corrupt. Unchanged files reuse their cached verdict.
+    ///
+    /// Exit status: 0 when every selected file was checked and none is corrupt,
+    /// 1 when a file is corrupt (or on an error), 3 when none is corrupt but
+    /// some could not be checked.
     Verify {
         /// Path to the SQLite database.
         db: PathBuf,
@@ -272,9 +276,22 @@ enum Command {
         /// List every non-OK file with its detail (not just the per-tier counts).
         #[arg(long)]
         verbose: bool,
-        /// Re-verify even files whose cached size/mtime is unchanged.
+        /// Decode every file again, whatever is cached.
         #[arg(long)]
         force: bool,
+        /// Bind each result to the SHA-256 of the checked bytes. A stored result
+        /// counts only while the file still has that digest; cached size and
+        /// times are not accepted as evidence. Reads every selected file.
+        #[arg(long)]
+        strict: bool,
+        /// Give up on a file after this many seconds (default: two minutes plus
+        /// one second per 512 KiB).
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Write a JSON manifest of every selected file, its result, and what
+        /// the result rests on. Refuses to replace an existing file.
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
     },
 
     /// Compute the whole-track loudness envelope backing the GUI waveform seek
@@ -1376,7 +1393,21 @@ fn main() -> Result<()> {
             root,
             verbose,
             force,
-        }) => block_on(run_verify(db, query, root, verbose, force)),
+            strict,
+            timeout,
+            manifest,
+        }) => block_on(run_verify(
+            db,
+            query,
+            root,
+            verbose,
+            VerifyOptions {
+                force,
+                receipts: strict,
+                timeout: timeout.map(std::time::Duration::from_secs),
+            },
+            manifest,
+        )),
         Some(Command::Waveform {
             db,
             query,
@@ -3816,20 +3847,6 @@ async fn run_replaygain_scan(
     Ok(())
 }
 
-/// The file's size + mtime (unix seconds) for the verify cache key, or `None`
-/// when it cannot be stat'd (missing / unreadable).
-fn file_size_mtime(path: &Path) -> Option<(i64, i64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let size = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Some((size, mtime))
-}
-
 /// Render an envelope's peaks as a fixed-width ASCII block sparkline, so the
 /// terminal shows the waveform's shape at a glance.
 fn sparkline(peak: &[f32], width: usize) -> String {
@@ -3919,106 +3936,39 @@ async fn run_verify(
     query: String,
     root: PathBuf,
     verbose: bool,
-    force: bool,
+    opts: VerifyOptions,
+    manifest: Option<PathBuf>,
 ) -> Result<()> {
+    if let Some(path) = &manifest
+        && path.exists()
+    {
+        anyhow::bail!("{} already exists", path.display());
+    }
     let pool = ReadPool::new(db.clone(), 3).context("opening read pool")?;
     let ids = resolve_selector(&pool, &query)?;
-    if ids.is_empty() {
+    if ids.is_empty() && manifest.is_none() {
         println!("no tracks match {query:?}");
         return Ok(());
     }
 
     // The matched tracks' relative paths + format (format picks flac vs ffmpeg).
-    let selected: Vec<(String, Option<String>)> = {
+    let (selected, stored) = {
         let conn = pool.open().context("opening pool connection")?;
-        track_render_rows(&conn)
+        let selected: Vec<(String, Option<String>)> = track_render_rows(&conn)
             .context("reading render rows")?
             .into_iter()
             .filter(|r| ids.contains(&r.track_id))
             .map(|r| (r.file_path, r.format))
-            .collect()
-    };
-
-    // Require the decoder(s) the selection actually needs, so a missing tool
-    // fails loudly up front rather than marking every file CORRUPT.
-    let needs_flac = selected
-        .iter()
-        .any(|(p, fmt)| is_flac_path(p, fmt.as_deref()));
-    let needs_ffmpeg = selected
-        .iter()
-        .any(|(p, fmt)| !is_flac_path(p, fmt.as_deref()));
-    if needs_flac && !flac_available() {
-        anyhow::bail!("flac not found on PATH; install it to verify FLAC files");
-    }
-    if needs_ffmpeg && !ffmpeg_available() {
-        anyhow::bail!("ffmpeg not found on PATH; install it to verify non-FLAC files");
-    }
-
-    // Cached verdicts, to skip files whose size+mtime are unchanged (unless --force).
-    let cached = {
-        let conn = pool.open().context("opening pool connection")?;
+            .collect();
         let paths: Vec<String> = selected.iter().map(|(p, _)| p.clone()).collect();
-        read_verify_results(&conn, &paths).context("reading verify cache")?
+        let stored = read_verify_results(&conn, &paths).context("reading verify cache")?;
+        (selected, stored)
     };
 
-    let mut to_check: Vec<(PathBuf, Option<String>)> = Vec::new();
-    let mut sizes: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
-    let mut skipped = 0usize;
-    let mut missing: Vec<String> = Vec::new();
-    // Per-tier counts: reuse cached verdicts for skipped files.
-    let mut counts: std::collections::BTreeMap<&'static str, usize> =
-        std::collections::BTreeMap::new();
-    let mut flagged: Vec<(String, VerifyVerdict, Option<String>)> = Vec::new();
+    let now = Utc::now().timestamp();
+    let mut report = verify_selection(&root, &selected, &stored, opts, now);
 
-    for (rel, fmt) in &selected {
-        let abs = root.join(rel);
-        let Some((size, mtime)) = file_size_mtime(&abs) else {
-            missing.push(rel.clone());
-            continue;
-        };
-        sizes.insert(rel.clone(), (size, mtime));
-        if !force
-            && let Some(row) = cached.get(rel)
-            && row.file_size == size
-            && row.file_mtime == mtime
-        {
-            skipped += 1;
-            *counts.entry(row.verdict.as_str()).or_default() += 1;
-            if row.verdict != VerifyVerdict::Ok {
-                flagged.push((rel.clone(), row.verdict, row.detail.clone()));
-            }
-            continue;
-        }
-        to_check.push((abs, fmt.clone()));
-    }
-
-    // Decode-verify the stale/new files in parallel, then map results back to the
-    // relative path (verify_files returns absolute paths in arbitrary order).
-    let checked_at = Utc::now().timestamp();
-    let results = verify_files(&to_check);
-    let mut rows: Vec<VerifyResultRow> = Vec::with_capacity(results.len());
-    for (abs, verdict, detail) in results {
-        let rel = abs
-            .strip_prefix(&root)
-            .unwrap_or(&abs)
-            .to_string_lossy()
-            .into_owned();
-        let (file_size, file_mtime) = sizes.get(&rel).copied().unwrap_or((0, 0));
-        *counts.entry(verdict.as_str()).or_default() += 1;
-        if verdict != VerifyVerdict::Ok {
-            flagged.push((rel.clone(), verdict, detail.clone()));
-        }
-        rows.push(VerifyResultRow {
-            file_path: rel,
-            file_size,
-            file_mtime,
-            verdict,
-            detail,
-            checked_at,
-        });
-    }
-
-    // Persist the fresh verdicts (one batched write).
+    let rows = std::mem::take(&mut report.rows);
     if !rows.is_empty() {
         let worker = spawn_worker(db).context("spawning worker")?;
         worker
@@ -4028,51 +3978,80 @@ async fn run_verify(
         worker.shutdown_ack().await.context("shutdown ack")?;
     }
 
-    // Report.
-    if verbose && !flagged.is_empty() {
-        flagged.sort_by(|a, b| b.1.as_str().cmp(a.1.as_str()).then(a.0.cmp(&b.0)));
-        for (path, verdict, detail) in &flagged {
-            match detail {
-                Some(d) => println!("{}\t{}\t{d}", verdict.as_str().to_uppercase(), path),
-                None => println!("{}\t{}", verdict.as_str().to_uppercase(), path),
+    if let Some(path) = &manifest {
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        writeln!(file, "{:#}", report.manifest(&query, now))
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.sync_all()?;
+    }
+
+    if verbose {
+        let mut flagged: Vec<_> = report
+            .files
+            .iter()
+            .filter(|f| matches!(f.outcome, Outcome::Checked(v) if v != VerifyVerdict::Ok))
+            .collect();
+        flagged.sort_by(|a, b| {
+            let tier = |f: &FileReport| std::cmp::Reverse(f.outcome.as_str());
+            (tier(a), &a.path).cmp(&(tier(b), &b.path))
+        });
+        for f in flagged {
+            let tier = f.outcome.as_str().to_uppercase();
+            match &f.detail {
+                Some(d) => println!("{tier}\t{}\t{d}", f.path),
+                None => println!("{tier}\t{}", f.path),
             }
         }
     }
-    for path in &missing {
-        eprintln!("warning: missing file (not verified): {path}");
+    for f in &report.files {
+        if matches!(f.outcome, Outcome::Checked(_)) {
+            continue;
+        }
+        let what = f.outcome.as_str().replace('_', " ");
+        match &f.detail {
+            Some(d) => eprintln!("warning: not verified ({what}): {}: {d}", f.path),
+            None => eprintln!("warning: not verified ({what}): {}", f.path),
+        }
     }
-    let corrupt = counts.get("corrupt").copied().unwrap_or(0);
+
+    let tier = |v| report.count(Outcome::Checked(v));
+    let stored_evidence = report
+        .files
+        .iter()
+        .filter(|f| matches!(f.evidence, Evidence::Cache | Evidence::Receipt))
+        .count();
     println!(
-        "verified {} file(s): {} ok, {} metadata, {} suspect, {} corrupt ({skipped} cached, {} missing)",
-        selected.len() - missing.len(),
-        counts.get("ok").copied().unwrap_or(0),
-        counts.get("metadata").copied().unwrap_or(0),
-        counts.get("suspect").copied().unwrap_or(0),
-        corrupt,
-        missing.len(),
+        "verified {} file(s): {} ok, {} metadata, {} suspect, {} corrupt ({stored_evidence} {}, {} missing)",
+        report.verified(),
+        tier(VerifyVerdict::Ok),
+        tier(VerifyVerdict::Metadata),
+        tier(VerifyVerdict::Suspect),
+        report.corrupt(),
+        if opts.receipts {
+            "by receipt"
+        } else {
+            "cached"
+        },
+        report.count(Outcome::Missing),
     );
-
-    // The Lattice contract: non-zero exit only when CORRUPT files exist.
-    if corrupt > 0 {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        std::process::exit(1);
+    if !report.complete() {
+        println!(
+            "partial: {} of {} selected file(s) could not be checked",
+            report.files.len() - report.verified(),
+            report.files.len(),
+        );
     }
-    Ok(())
-}
 
-/// Whether a relative path / format marks a FLAC (mirrors `verify::is_flac`,
-/// duplicated here to pick the required decoder before calling into core).
-fn is_flac_path(rel: &str, format: Option<&str>) -> bool {
-    if let Some(f) = format
-        && f.eq_ignore_ascii_case("flac")
-    {
-        return true;
-    }
-    Path::new(rel)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+    let code = match (report.corrupt(), report.complete()) {
+        (0, true) => return Ok(()),
+        (0, false) => 3,
+        _ => 1,
+    };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
 }
 
 /// Map the repeatable `--tier` flags to `DedupOptions` (empty = all tiers).

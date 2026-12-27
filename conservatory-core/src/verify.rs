@@ -8,16 +8,21 @@
 //! (`replaygain.rs`) and `ffprobe` (`conservatory-audiobooks`); a player decoder
 //! was rejected because it is lenient by design and would weaken the verdicts.
 //!
+//! Only a decoder that ran and rejected the audio makes a file CORRUPT. A missing
+//! file, a missing or crashed decoder, a timeout, and an unreadable disk are
+//! their own [`Outcome`]s (issue #65). `verify_run` turns single checks into a
+//! run with cached results, receipts, and a manifest.
+//!
 //! The shell-out wrappers are thin; the *classification* (which tier a tool's
 //! exit + stderr maps to) is factored into pure functions so it is unit-tested
 //! without the binaries present.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use crate::errors::{Error, Result};
+use crate::mover::identity::sha256_file;
 
 /// The integrity verdict for one file (Lattice's four tiers), ordered by
 /// severity. Stored in the DB as the lowercase string from [`Self::as_str`].
@@ -63,46 +68,220 @@ impl std::str::FromStr for VerifyVerdict {
     }
 }
 
-/// Whether `format`/the path extension marks this as a FLAC (the `flac -t` path).
-fn is_flac(path: &Path, format: Option<&str>) -> bool {
-    if let Some(f) = format
-        && f.eq_ignore_ascii_case("flac")
-    {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+/// What a check of one file established. Everything but `Checked` means the
+/// audio's condition is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Checked(VerifyVerdict),
+    /// No file at the path.
+    Missing,
+    /// The file is there but could not be read (permissions, an I/O error).
+    Unreadable,
+    /// The decoder is not installed, or lacks the codec.
+    DecoderUnavailable,
+    /// The decoder could not be run or died before giving an answer.
+    DecoderError,
+    TimedOut,
+    /// The file changed during the check, so the result fits neither version.
+    Changed,
 }
 
-/// Decode-verify one file, returning its tier and a short detail message
-/// (`None` for OK). `format` (the DB's `tracks.format`, when known) picks the
-/// decoder; the path extension is the fallback. A spawn failure (the tool is not
-/// installed) is an `Err`, distinct from a CORRUPT verdict.
-pub fn verify_file(
-    abs_path: &Path,
-    format: Option<&str>,
-) -> Result<(VerifyVerdict, Option<String>)> {
-    if is_flac(abs_path, format) {
-        let out = Command::new("flac")
-            .arg("-t")
-            .arg("-s")
-            .arg("--")
-            .arg(abs_path)
-            .output()
-            .map_err(|e| Error::Verify(format!("running flac (is it installed?): {e}")))?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Ok(classify_flac(out.status.success(), &stderr))
-    } else {
-        let out = Command::new("ffmpeg")
-            .args(["-v", "warning", "-nostdin", "-i"])
-            .arg(abs_path)
-            .args(["-f", "null", "-"])
-            .output()
-            .map_err(|e| Error::Verify(format!("running ffmpeg (is it installed?): {e}")))?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Ok(classify_ffmpeg(out.status.success(), &stderr))
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checked(v) => v.as_str(),
+            Self::Missing => "missing",
+            Self::Unreadable => "unreadable",
+            Self::DecoderUnavailable => "decoder_unavailable",
+            Self::DecoderError => "decoder_error",
+            Self::TimedOut => "timeout",
+            Self::Changed => "changed",
+        }
     }
+
+    /// The outcome of failing to read the file itself.
+    pub(crate) fn from_io(e: &io::Error) -> (Self, Option<String>) {
+        match e.kind() {
+            io::ErrorKind::NotFound => (Self::Missing, None),
+            _ => (Self::Unreadable, Some(e.to_string())),
+        }
+    }
+}
+
+/// The external tool that checks a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoder {
+    Flac,
+    Ffmpeg,
+}
+
+impl Decoder {
+    /// `flac` for FLAC (`format` is the DB's `tracks.format`; the extension is
+    /// the fallback), `ffmpeg` for the rest.
+    pub fn for_file(path: &Path, format: Option<&str>) -> Self {
+        let flac = |s: &str| s.eq_ignore_ascii_case("flac");
+        let by_extension = || path.extension().and_then(|e| e.to_str()).is_some_and(flac);
+        if format.is_some_and(flac) || by_extension() {
+            Self::Flac
+        } else {
+            Self::Ffmpeg
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Ffmpeg => "ffmpeg",
+        }
+    }
+
+    /// Names the arguments and classification rules behind a verdict. Change it
+    /// with either, so stored results from the old rules are checked again.
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::Flac => "flac-test/1",
+            Self::Ffmpeg => "ffmpeg-null/1",
+        }
+    }
+
+    /// What a clean result means, for the manifest.
+    pub fn proves(self) -> &'static str {
+        match self {
+            Self::Flac => {
+                "full decode, checked against the MD5 stored in the stream when it has one"
+            }
+            Self::Ffmpeg => {
+                "full decode without decoder errors; the format carries no checksum of the audio"
+            }
+        }
+    }
+
+    /// The first line of the tool's version output, or `None` if it cannot run.
+    pub fn version(self) -> Option<String> {
+        let flag = match self {
+            Self::Flac => "--version",
+            Self::Ffmpeg => "-version",
+        };
+        let out = Command::new(self.name()).arg(flag).output().ok()?;
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_string();
+        (out.status.success() && !line.is_empty()).then_some(line)
+    }
+
+    fn command(self, path: &Path) -> Command {
+        let mut cmd = Command::new(self.name());
+        match self {
+            Self::Flac => cmd.args(["-t", "-s", "--"]).arg(path),
+            Self::Ffmpeg => cmd
+                .args(["-v", "warning", "-nostdin", "-i"])
+                .arg(path)
+                .args(["-f", "null", "-"]),
+        };
+        cmd
+    }
+}
+
+/// A limit no healthy file reaches: two minutes, plus a second per 512 KiB.
+pub fn default_timeout(size: u64) -> Duration {
+    Duration::from_secs(120 + size / (512 * 1024))
+}
+
+/// Decode-verify one file, returning what was established and a short detail
+/// (`None` when there is nothing to add).
+pub fn check_file(path: &Path, decoder: Decoder, timeout: Duration) -> (Outcome, Option<String>) {
+    // Opened here first: the decoders report an absent or forbidden file with
+    // the same exit status as a damaged one.
+    if let Err(e) = std::fs::File::open(path) {
+        return Outcome::from_io(&e);
+    }
+    let name = decoder.name();
+    let (status, stderr) = match run_limited(decoder.command(path), timeout) {
+        Ok(Some(done)) => done,
+        Ok(None) => {
+            let why = format!("{name} gave no answer in {}s", timeout.as_secs());
+            return (Outcome::TimedOut, Some(why));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let why = format!("{name} not found on PATH");
+            return (Outcome::DecoderUnavailable, Some(why));
+        }
+        Err(e) => return (Outcome::DecoderError, Some(format!("running {name}: {e}"))),
+    };
+    if status.code().is_none() {
+        return (Outcome::DecoderError, Some(format!("{name}: {status}")));
+    }
+    if !status.success()
+        && let Some(outcome) = tool_failure(&stderr)
+    {
+        return (outcome, first_meaningful_line(&stderr));
+    }
+    let (verdict, detail) = match decoder {
+        Decoder::Flac => classify_flac(status.success(), &stderr),
+        Decoder::Ffmpeg => classify_ffmpeg(status.success(), &stderr),
+    };
+    // A failing disk also makes a decoder complain. Bad audio is a claim about
+    // bytes that can be read.
+    if verdict.is_corrupt()
+        && let Err(e) = sha256_file(path)
+    {
+        return Outcome::from_io(&e);
+    }
+    (Outcome::Checked(verdict), detail)
+}
+
+/// A failed run whose message blames the tool, not the audio.
+fn tool_failure(stderr: &str) -> Option<Outcome> {
+    let low = stderr.to_ascii_lowercase();
+    let has = |markers: &[&str]| markers.iter().any(|m| low.contains(m));
+    if has(&[
+        "decoder not found",
+        "no decoder found",
+        "unknown decoder",
+        "error while loading shared libraries",
+    ]) {
+        Some(Outcome::DecoderUnavailable)
+    } else if has(&["cannot allocate memory", "memory allocation"]) {
+        Some(Outcome::DecoderError)
+    } else {
+        None
+    }
+}
+
+/// Run `cmd` to completion and return its status and stderr, or `None` if it
+/// had to be killed at `timeout`.
+fn run_limited(mut cmd: Command, timeout: Duration) -> io::Result<Option<(ExitStatus, String)>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drained on its own thread so a chatty decoder cannot fill the pipe and
+    // stall. Left behind on a timeout: anything the child spawned may still
+    // hold the pipe open.
+    let mut pipe = child.stderr.take().expect("stderr is piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    };
+    Ok(Some((status, reader.join().unwrap_or_default())))
 }
 
 /// Classify a `flac -t` run. `flac -t` is effectively binary: it verifies the
@@ -195,64 +374,14 @@ fn first_meaningful_line(stderr: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Verify many files in parallel and return `(path, verdict, detail)` per file
-/// (in arbitrary order; the caller re-associates by path). Parallelism is
-/// `available_parallelism()` scoped threads pulling from a shared cursor, so a
-/// large library saturates the CPU without a thread per file and without a new
-/// dependency. A file whose tool fails to spawn yields a CORRUPT verdict with
-/// the error as detail (a missing tool surfaces once, per file, rather than
-/// aborting the whole run).
-pub fn verify_files(
-    items: &[(PathBuf, Option<String>)],
-) -> Vec<(PathBuf, VerifyVerdict, Option<String>)> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(items.len());
-    let cursor = AtomicUsize::new(0);
-    let out: Mutex<Vec<(PathBuf, VerifyVerdict, Option<String>)>> =
-        Mutex::new(Vec::with_capacity(items.len()));
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let i = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some((path, format)) = items.get(i) else {
-                        break;
-                    };
-                    let (verdict, detail) = match verify_file(path, format.as_deref()) {
-                        Ok(r) => r,
-                        Err(e) => (VerifyVerdict::Corrupt, Some(e.to_string())),
-                    };
-                    out.lock().unwrap().push((path.clone(), verdict, detail));
-                }
-            });
-        }
-    });
-
-    out.into_inner().unwrap()
-}
-
 /// Whether `flac` is on `PATH` (so the CLI can warn helpfully up front).
 pub fn flac_available() -> bool {
-    Command::new("flac")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    Decoder::Flac.version().is_some()
 }
 
 /// Whether `ffmpeg` is on `PATH`.
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    Decoder::Ffmpeg.version().is_some()
 }
 
 #[cfg(test)]
@@ -352,10 +481,55 @@ mod tests {
 
     #[test]
     fn flac_detection() {
-        assert!(is_flac(Path::new("/x/y.flac"), None));
-        assert!(is_flac(Path::new("/x/y.FLAC"), None));
-        assert!(is_flac(Path::new("/x/y.mp3"), Some("flac"))); // format wins
-        assert!(!is_flac(Path::new("/x/y.mp3"), Some("mp3")));
-        assert!(!is_flac(Path::new("/x/y.opus"), None));
+        let pick = |p: &str, f| Decoder::for_file(Path::new(p), f);
+        assert_eq!(pick("/x/y.flac", None), Decoder::Flac);
+        assert_eq!(pick("/x/y.FLAC", None), Decoder::Flac);
+        assert_eq!(pick("/x/y.mp3", Some("flac")), Decoder::Flac); // format wins
+        assert_eq!(pick("/x/y.mp3", Some("mp3")), Decoder::Ffmpeg);
+        assert_eq!(pick("/x/y.opus", None), Decoder::Ffmpeg);
+    }
+
+    #[test]
+    fn a_missing_codec_is_the_tools_problem() {
+        for msg in [
+            "Decoding requested, but no decoder found for: ape",
+            "Error opening input files: Decoder not found",
+            "flac: error while loading shared libraries: libFLAC.so.14",
+        ] {
+            assert_eq!(
+                tool_failure(msg),
+                Some(Outcome::DecoderUnavailable),
+                "{msg}"
+            );
+        }
+        assert_eq!(tool_failure("Error while decoding stream #0:0"), None);
+    }
+
+    #[test]
+    fn a_stuck_or_killed_decoder_is_not_a_verdict() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let start = Instant::now();
+        // The sleep outlives the shell and keeps stderr open.
+        let r = run_limited(sh("sleep 20 & wait"), Duration::from_millis(100)).unwrap();
+        assert!(r.is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        let (status, _) = run_limited(sh("kill -9 $$"), Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), None);
+
+        // More stderr than a pipe holds.
+        let (status, err) = run_limited(
+            sh("head -c 300000 /dev/zero | tr '\\0' x >&2; exit 3"),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((status.code(), err.len()), (Some(3), 300_000));
     }
 }

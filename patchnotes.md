@@ -1,5 +1,12 @@
 # Patch Notes
 
+## v0.11.0: separate verification failures from audio corruption (2026-12-26)
+
+- `verify` calls a file corrupt only when a decoder ran and rejected its audio. A missing or unreadable file, a missing or crashed decoder, a timeout, and a file that changed mid-check are reported separately and never cached. Previously, a decoder that disappeared or failed to start marked files as corrupt. (#65)
+- **Changed exit status:** 0 now means every selected file was checked and none is corrupt. 1 still means corruption or an error. 3 means nothing is corrupt but some files could not be checked; missing files used to exit 0. (#65)
+- Cached results are tied to nanosecond file times, including the change time that programs cannot set back, and to the decoder, its version, and the check profile. An edit that keeps a file's size and modification time is checked again, and so is everything after a decoder upgrade. Results from earlier versions are checked once more. (#65)
+- `--strict` ties each result to the SHA-256 of the checked bytes and accepts a stored result only while the file still has that digest. `--manifest FILE` writes a JSON record of the selection, each result, what it rests on, and what the checks cannot show. `--timeout SECONDS` replaces the size-based limit per file. (#65)
+
 ## v0.10.12: verify file identity before replaying or undoing moves (2026-12-26)
 
 - The mover identifies files by more than a path and a length before it finishes, repeats, or undoes a move. Each journaled operation records the file it carries, plus a SHA-256 once it has to copy bytes. An interrupted move between filesystems no longer mistakes a different file of the same size for its finished copy and deletes the source. Moves within one filesystem still never read file contents. (#64)
